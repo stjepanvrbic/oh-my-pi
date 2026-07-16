@@ -2050,6 +2050,22 @@ export const SETTINGS_SCHEMA = {
 		},
 	},
 
+	"compaction.thresholdPercentByModel": {
+		type: "record",
+		default: EMPTY_NUMBER_RECORD,
+		ui: {
+			tab: "context",
+			group: "Compaction",
+			label: "Per-Model Thresholds",
+			description:
+				"Per-model compaction trigger overrides keyed by provider/model-id; a model's percent or token override beats both global thresholds",
+		},
+	},
+	"compaction.thresholdTokensByModel": {
+		type: "record",
+		default: EMPTY_NUMBER_RECORD,
+	},
+
 	"compaction.handoffSaveToDisk": {
 		type: "boolean",
 		default: false,
@@ -5149,6 +5165,8 @@ export interface CompactionSettings {
 	strategy: "context-full" | "handoff" | "shake" | "snapcompact" | "off";
 	thresholdPercent: number;
 	thresholdTokens: number;
+	thresholdPercentByModel: Record<string, number>;
+	thresholdTokensByModel: Record<string, number>;
 	reserveTokens: number | undefined;
 	keepRecentTokens: number;
 	midTurnEnabled: boolean;

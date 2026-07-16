@@ -535,6 +535,10 @@ compaction:
   midTurnEnabled: true      # check thresholds between tool-loop provider requests
   thresholdPercent: -1       # -1 = default reserve-based behavior
   thresholdTokens: -1        # fixed token limit when > 0
+  thresholdPercentByModel:   # per-model percent overrides, keyed by provider/model-id
+    openai-codex/gpt-5.6-sol: 95
+  thresholdTokensByModel:    # per-model fixed-token overrides, keyed by provider/model-id
+    anthropic/claude-opus-4: 150000
   remoteEnabled: true
 
 memory:
@@ -549,6 +553,8 @@ memory:
 | `compaction.strategy` | enum | `snapcompact` | `context-full`, `handoff`, `shake`, `snapcompact`, `off`. |
 | `compaction.thresholdPercent` | number | `-1` | Percent-of-context trigger; `-1` = reserve-based default. |
 | `compaction.thresholdTokens` | number | `-1` | Fixed token trigger when `> 0`. |
+| `compaction.thresholdPercentByModel` | record | `{}` | Per-model percent triggers keyed by exact `provider/model-id`. |
+| `compaction.thresholdTokensByModel` | record | `{}` | Per-model fixed token triggers keyed by exact `provider/model-id`. |
 | `compaction.reserveTokens` | number | `16384` | Tokens reserved for the next turn. |
 | `compaction.keepRecentTokens` | number | `20000` | Recent tokens always preserved. |
 | `compaction.remoteEnabled` | boolean | `true` | Allow remote compaction service. |
@@ -557,6 +563,8 @@ memory:
 | `autolearn.enabled` | boolean | `false` | Experimental: after the agent stops, nudge it to capture lessons to memory and create/enhance isolated managed skills under `~/.omp/agent/managed-skills`. Enables the `manage_skill` tool (and `learn` when a memory backend is active). |
 | `autolearn.autoContinue` | boolean | `false` | When `autolearn.enabled`, auto-run one capture turn at stop (uses extra tokens). Off = a passive reminder rides your next turn. |
 | `autolearn.minToolCalls` | number | `5` | Only nudge after a turn that used at least this many tools. |
+
+Per-model overrides are keyed by the exact `provider/model-id` selector and resolve as: per-model tokens > per-model percent > global tokens > global percent > reserve-based default.
 
 `compaction` has additional tuning keys (idle compaction, supersede/drop heuristics) visible in `omp config list`. See [Compaction](./compaction.md) for the full strategy reference.
 

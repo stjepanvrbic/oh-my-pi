@@ -944,4 +944,99 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(continueSpy).toHaveBeenCalledTimes(1);
 		await session.waitForIdle();
 	});
+
+	it("triggers threshold compaction from an active-model percent override when the global threshold would not", async () => {
+		session.settings.set("compaction.thresholdPercentByModel", { "anthropic/claude-sonnet-4-5": 60 });
+
+		let decision: Record<string, unknown> | undefined;
+		vi.spyOn(logger, "debug").mockImplementation((message, context) => {
+			if (message === "Auto-compaction threshold decision") decision = context;
+		});
+
+		// Defensive: mirror the resume-drain stub so any queued continuation settles
+		// instead of spinning the drain (see the threshold test above).
+		vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+			session.agent.clearAllQueues();
+		});
+
+		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
+		session.subscribe(event => {
+			if (event.type === "auto_compaction_end") onCompactionDone();
+		});
+
+		// 151k billed context: below the reserve-based global default (170k for the
+		// pinned 200k window) but above the 60% per-model override (120k).
+		const assistantMsg = {
+			role: "assistant" as const,
+			content: [{ type: "text" as const, text: "Done." }],
+			api: "anthropic-messages" as const,
+			provider: "anthropic" as const,
+			model: "claude-sonnet-4-5",
+			stopReason: "stop" as const,
+			usage: {
+				input: 150000,
+				output: 1000,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 151000,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			timestamp: Date.now(),
+		};
+
+		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
+
+		await withTimeout(compactionDone, 1000, "Override-driven compaction timed out");
+
+		expect(decision?.thresholdTokens).toBe(120000);
+		const runtimeSignals = getRuntimeSignals();
+		expect(runtimeSignals).toContain("compaction:start:threshold");
+		expect(runtimeSignals.some(signal => signal.startsWith("compaction:end:"))).toBe(true);
+	});
+
+	it("ignores a percent override keyed to the same model id under a different provider", async () => {
+		session.settings.set("compaction.thresholdPercentByModel", { "openai/claude-sonnet-4-5": 60 });
+
+		const { promise: decisionLogged, resolve: onDecision } = Promise.withResolvers<
+			Record<string, unknown> | undefined
+		>();
+		vi.spyOn(logger, "debug").mockImplementation((message, context) => {
+			if (message === "Auto-compaction threshold decision") onDecision(context);
+		});
+
+		// Same 151k billed context as the positive case above: under the 170k
+		// reserve-based global default, so only an active-model override could trigger.
+		const assistantMsg = {
+			role: "assistant" as const,
+			content: [{ type: "text" as const, text: "Done." }],
+			api: "anthropic-messages" as const,
+			provider: "anthropic" as const,
+			model: "claude-sonnet-4-5",
+			stopReason: "stop" as const,
+			usage: {
+				input: 150000,
+				output: 1000,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 151000,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			timestamp: Date.now(),
+		};
+
+		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
+
+		const decision = await withTimeout(decisionLogged, 1000, "Threshold decision timed out");
+
+		// The mismatched selector must fall through to the global default and not compact.
+		expect(decision?.thresholdTokens).toBe(170000);
+		expect(decision?.shouldCompact).toBe(false);
+		await session.waitForIdle();
+
+		const runtimeSignals = getRuntimeSignals();
+		expect(runtimeSignals).not.toContain("compaction:start:threshold");
+		expect(runtimeSignals).not.toContain("before_compact:enter");
+	});
 });

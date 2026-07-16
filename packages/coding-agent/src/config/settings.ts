@@ -36,6 +36,7 @@ import { type EditMode, normalizeEditMode } from "../utils/edit-mode";
 import { withFileLock } from "./file-lock";
 import {
 	type BashInterceptorRule,
+	type CompactionSettings,
 	type GroupPrefix,
 	type GroupTypeMap,
 	getDefault,
@@ -135,6 +136,67 @@ export function validateProviderMaxInFlightRequests(value: unknown): Record<stri
 		throw new Error(`Provider request limits must be positive numbers: ${invalidProviders.join(", ")}`);
 	}
 	return normalized;
+}
+
+type ModelThresholdKind = "percent" | "tokens";
+
+export function normalizeModelThresholdValue(value: unknown, kind: ModelThresholdKind): number | undefined {
+	if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+	if (kind === "percent" ? value < 1 || value > 99 : value < 1) return undefined;
+	return Math.floor(value);
+}
+
+/** Drop non-finite/out-of-range entries; keys are exact `provider/id` selectors. */
+export function normalizeModelThresholdRecord(value: unknown, kind: ModelThresholdKind): Record<string, number> {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+	const normalized: Record<string, number> = {};
+	for (const [selector, raw] of Object.entries(value)) {
+		const threshold = normalizeModelThresholdValue(raw, kind);
+		if (threshold !== undefined) normalized[selector] = threshold;
+	}
+	return normalized;
+}
+
+export function validateModelThresholdRecord(value: unknown, kind: ModelThresholdKind): Record<string, number> {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+	const invalidSelectors: string[] = [];
+	const normalized: Record<string, number> = {};
+	for (const [selector, raw] of Object.entries(value)) {
+		const threshold = normalizeModelThresholdValue(raw, kind);
+		if (threshold === undefined) {
+			invalidSelectors.push(selector);
+			continue;
+		}
+		normalized[selector] = threshold;
+	}
+	if (invalidSelectors.length > 0) {
+		const constraint = kind === "percent" ? "percent must be 1-99" : "tokens must be positive numbers";
+		throw new Error(`Per-model threshold ${constraint}: ${invalidSelectors.join(", ")}`);
+	}
+	return normalized;
+}
+
+function modelThresholdRecordValue(record: unknown, key: string, kind: ModelThresholdKind): number | undefined {
+	if (!record || typeof record !== "object" || Array.isArray(record)) return undefined;
+	return normalizeModelThresholdValue(Reflect.get(record, key), kind);
+}
+
+/**
+ * Apply per-model overrides to a compaction settings snapshot.
+ * Per-model tokens > per-model percent > global tokens > global percent > reserve default.
+ * Returns the same reference when no override applies.
+ */
+export function applyModelCompactionOverrides(
+	settings: CompactionSettings,
+	model: { provider: string; id: string } | null | undefined,
+): CompactionSettings {
+	if (!model) return settings;
+	const key = `${model.provider}/${model.id}`;
+	const tokens = modelThresholdRecordValue(settings.thresholdTokensByModel, key, "tokens");
+	if (tokens !== undefined) return { ...settings, thresholdTokens: tokens, thresholdPercent: -1 };
+	const percent = modelThresholdRecordValue(settings.thresholdPercentByModel, key, "percent");
+	if (percent !== undefined) return { ...settings, thresholdTokens: -1, thresholdPercent: percent };
+	return settings;
 }
 
 const PATH_SCOPED_ARRAY_SETTINGS = new Set<SettingPath>(["enabledModels", "disabledProviders"]);

@@ -64,6 +64,29 @@ Compaction/context maintenance can run in six ways:
 5. **Mid-turn threshold maintenance**: before the next provider request when a tool-loop turn crosses the threshold and `compaction.midTurnEnabled !== false`.
 6. **Idle maintenance**: `runIdleCompaction()` can invoke the same auto-maintenance path with reason `"idle"`.
 
+### Threshold resolution
+
+Threshold-driven triggers (post-turn, mid-turn, and pre-prompt) compare adjusted context tokens against a resolved threshold and fire only when `contextTokens > threshold` — exact equality never compacts.
+
+The threshold for the model whose context window is being evaluated resolves in order:
+
+1. `compaction.thresholdTokensByModel[provider/model-id]` (finite, `>= 1`; floored to an integer)
+2. `compaction.thresholdPercentByModel[provider/model-id]` (finite, `1`–`99`; floored to an integer)
+3. `compaction.thresholdTokens` (`> 0`)
+4. `compaction.thresholdPercent` (`> 0`)
+5. reserve-based default: `contextWindow - max(15% of contextWindow, reserveTokens)`
+
+Any per-model entry beats both global knobs; within a model, a token override beats a percent override (mirroring the global pair). Record keys are exact `provider/model-id` selectors (`${model.provider}/${model.id}`) — never a bare model id, no fuzzy or wildcard matching. Malformed entries (non-numbers, out-of-range values) are ignored at read time and resolution falls through to the next tier.
+
+```yaml
+compaction:
+  thresholdPercent: 70
+  thresholdPercentByModel:
+    openai-codex/gpt-5.6-sol: 95 # compact this model at 95% of its context window
+  thresholdTokensByModel:
+    some-provider/some-model: 200000 # absolute trigger; tokens beat percent for the same model
+```
+
 ### Compaction shape (visual)
 
 ```text
@@ -413,7 +436,8 @@ From `settings-schema.ts`:
 - `compaction.midTurnEnabled` = `true`
 - `compaction.remoteEnabled` = `true`
 - `compaction.remoteEndpoint` = `undefined`
-- `compaction.thresholdPercent` = `-1` and `compaction.thresholdTokens` = `-1`; when no positive override is set, the threshold is `contextWindow - max(15% of contextWindow, reserveTokens)`
+- `compaction.thresholdPercent` = `-1` and `compaction.thresholdTokens` = `-1`; global tokens beat global percent, and both are beaten by any per-model entry — when nothing applies, the threshold is `contextWindow - max(15% of contextWindow, reserveTokens)`
+- `compaction.thresholdPercentByModel` = `{}` and `compaction.thresholdTokensByModel` = `{}`; `Record<string, number>` keyed by exact `provider/model-id` selectors (see [Threshold resolution](#threshold-resolution))
 - `compaction.idleEnabled` = `false`
 - `compaction.idleThresholdTokens` = `200000`
 - `compaction.idleTimeoutSeconds` = `300`

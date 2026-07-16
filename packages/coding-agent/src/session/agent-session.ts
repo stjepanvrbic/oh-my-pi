@@ -192,6 +192,7 @@ import { expandPromptTemplate, type PromptTemplate } from "../config/prompt-temp
 import { buildServiceTierByFamily, serviceTierForAllFamilies, serviceTierSettingToTier } from "../config/service-tier";
 import type { Settings, SkillsSettings } from "../config/settings";
 import {
+	applyModelCompactionOverrides,
 	getDefault,
 	onAppendOnlyModeChanged,
 	onModelRolesChanged,
@@ -3286,12 +3287,11 @@ export class AgentSession {
 
 	async #maintainAdvisorContext(advisor: ActiveAdvisor, incomingTokens: number): Promise<boolean> {
 		const agent = advisor.agent;
-
-		const compactionSettings = this.settings.getGroup("compaction");
+		const advisorModel = agent.state.model;
+		let compactionSettings = this.#effectiveCompactionSettings(advisorModel);
 		if (compactionSettings.strategy === "off") return false;
 		if (!compactionSettings.enabled) return false;
 
-		const advisorModel = agent.state.model;
 		const contextWindow = advisorModel.contextWindow ?? 0;
 		if (contextWindow <= 0) return false;
 
@@ -3311,8 +3311,10 @@ export class AgentSession {
 			const newModel = agent.state.model;
 			const newWindow = newModel.contextWindow ?? 0;
 			if (newWindow > 0) {
-				const stillNeedsCompaction = shouldCompact(contextTokens, newWindow, compactionSettings);
+				const promotedSettings = this.#effectiveCompactionSettings(newModel);
+				const stillNeedsCompaction = shouldCompact(contextTokens, newWindow, promotedSettings);
 				if (!stillNeedsCompaction) return false;
+				compactionSettings = promotedSettings;
 			}
 		}
 
@@ -9750,6 +9752,10 @@ export class AgentSession {
 		return resolveModelServiceTier(this.#serviceTierByFamily, model);
 	}
 
+	#effectiveCompactionSettings(model: Model | null | undefined = this.model): CompactionSettings {
+		return applyModelCompactionOverrides(this.settings.getGroup("compaction"), model);
+	}
+
 	/** The live per-family tier map, or `null` when empty (for session persistence). */
 	#serviceTierEntry(): ServiceTierByFamily | null {
 		return Object.keys(this.#serviceTierByFamily).length > 0 ? this.#serviceTierByFamily : null;
@@ -10097,7 +10103,7 @@ export class AgentSession {
 				throw new Error("No model selected");
 			}
 
-			const compactionSettings = this.settings.getGroup("compaction");
+			const compactionSettings = this.#effectiveCompactionSettings();
 			// The `/compact <mode>` override (resolved above) replaces the configured
 			// strategy/remote flags for this one invocation. Merged before
 			// prepareCompaction so the remote gating (preparation.settings.
@@ -10722,7 +10728,7 @@ export class AgentSession {
 		if (!model) return;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
-		const compactionSettings = this.settings.getGroup("compaction");
+		const compactionSettings = this.#effectiveCompactionSettings();
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
 		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) return;
 
@@ -10780,7 +10786,7 @@ export class AgentSession {
 		const contextWindow = model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
 
-		const compactionSettings = this.settings.getGroup("compaction");
+		const compactionSettings = this.#effectiveCompactionSettings();
 		if (
 			!compactionSettings.enabled ||
 			compactionSettings.strategy === "off" ||
@@ -10907,7 +10913,7 @@ export class AgentSession {
 			}
 
 			// No promotion target available fall through to compaction
-			const compactionSettings = this.settings.getGroup("compaction");
+			const compactionSettings = this.#effectiveCompactionSettings();
 			if (compactionSettings.enabled && compactionSettings.strategy !== "off") {
 				return await this.#runRecoveryCompactionWithRollback("overflow", assistantMessage, allowDefer, {
 					autoContinue,
@@ -10980,7 +10986,7 @@ export class AgentSession {
 				return COMPACTION_CHECK_CONTINUATION;
 			}
 
-			const incompleteCompactionSettings = this.settings.getGroup("compaction");
+			const incompleteCompactionSettings = this.#effectiveCompactionSettings();
 			if (incompleteCompactionSettings.enabled && incompleteCompactionSettings.strategy !== "off") {
 				logger.debug("Compaction triggered by response.incomplete (length stop, no promotion target)", {
 					model: `${assistantMessage.provider}/${assistantMessage.model}`,
@@ -11004,7 +11010,7 @@ export class AgentSession {
 		// setting.
 		const supersedeResult = await this.#pruneStaleToolResults();
 
-		const compactionSettings = this.settings.getGroup("compaction");
+		const compactionSettings = this.#effectiveCompactionSettings();
 		if (!compactionSettings.enabled || compactionSettings.strategy === "off") return COMPACTION_CHECK_NONE;
 
 		// Case 4: Threshold - turn succeeded but context is getting large
@@ -12757,7 +12763,7 @@ export class AgentSession {
 	#compactionCreatedHeadroom(): boolean {
 		const contextWindow = this.model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
-		const compactionSettings = this.settings.getGroup("compaction");
+		const compactionSettings = this.#effectiveCompactionSettings();
 		const residualTokens = compactionContextTokens(
 			this.getContextUsage({ contextWindow })?.tokens ?? 0,
 			this.#estimateStoredContextTokens(),
@@ -12801,7 +12807,7 @@ export class AgentSession {
 	#compactionCreatedRetryFit(): boolean {
 		const contextWindow = this.model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
-		const compactionSettings = this.settings.getGroup("compaction");
+		const compactionSettings = this.#effectiveCompactionSettings();
 		const residualTokens = compactionContextTokens(
 			this.getContextUsage({ contextWindow })?.tokens ?? 0,
 			this.#estimateStoredContextTokens(),
@@ -12918,7 +12924,7 @@ export class AgentSession {
 			phase?: CodexCompactionContext["phase"];
 		} = {},
 	): Promise<CompactionCheckResult> {
-		const compactionSettings = this.settings.getGroup("compaction");
+		const compactionSettings = this.#effectiveCompactionSettings();
 		if (compactionSettings.strategy === "off") return COMPACTION_CHECK_NONE;
 		if (reason !== "idle" && !compactionSettings.enabled) return COMPACTION_CHECK_NONE;
 		const generation = this.#promptGeneration;
@@ -13633,7 +13639,7 @@ export class AgentSession {
 			// without that pre-shake savings, shake can fall through to context-full
 			// even though the post-prune history is already inside the recovery band.
 			const contextWindow = this.model?.contextWindow ?? 0;
-			const compactionSettings = this.settings.getGroup("compaction");
+			const compactionSettings = this.#effectiveCompactionSettings();
 			let stillOverThreshold = false;
 			if (contextWindow > 0) {
 				if (typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)) {

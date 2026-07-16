@@ -108,6 +108,26 @@ describe("settings layout", () => {
 		});
 	});
 
+	it("shows per-model compaction thresholds as a context compaction submenu setting", () => {
+		const [def] = getSettingsForTab("context").filter(item => item.path === "compaction.thresholdPercentByModel");
+
+		expect(def).toMatchObject({
+			path: "compaction.thresholdPercentByModel",
+			type: "modelThresholds",
+			tab: "context",
+			group: "Compaction",
+		});
+	});
+
+	it("keeps compaction.thresholdTokensByModel hidden from the settings UI", () => {
+		expect("ui" in SETTINGS_SCHEMA["compaction.thresholdTokensByModel"]).toBe(false);
+
+		for (const tab of SETTING_TABS) {
+			const defs = getSettingsForTab(tab).filter(item => item.path === "compaction.thresholdTokensByModel");
+			expect(defs).toEqual([]);
+		}
+	});
+
 	it("exposes retry fallback chains as editable JSON in the model settings", () => {
 		const def = getSettingsForTab("model").find(item => item.path === "retry.fallbackChains");
 

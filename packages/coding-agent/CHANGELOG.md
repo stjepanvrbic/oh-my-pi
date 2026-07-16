@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added per-model compaction threshold overrides: `compaction.thresholdPercentByModel` and `compaction.thresholdTokensByModel` map exact `provider/model-id` selectors to a percent (1-99) or token count, taking precedence over the global thresholds (per-model tokens > per-model percent > global tokens > global percent); manageable via the new Per-Model Thresholds editor in `/settings`
+
 ## [17.0.1] - 2026-07-16
 
 ### Changed

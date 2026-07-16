@@ -1,5 +1,5 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Effort } from "@oh-my-pi/pi-ai";
+import type { Effort, Model } from "@oh-my-pi/pi-ai";
 import {
 	type Component,
 	Container,
@@ -29,9 +29,13 @@ import type { ShapeTarget } from "@oh-my-pi/snapcompact";
 import {
 	getDefault,
 	getType,
+	getUi,
+	normalizeModelThresholdRecord,
+	normalizeModelThresholdValue,
 	normalizeProviderMaxInFlightRequests,
 	type SettingPath,
 	settings,
+	validateModelThresholdRecord,
 	validateProviderMaxInFlightRequests,
 } from "../../config/settings";
 import type {
@@ -44,11 +48,32 @@ import { SETTING_TABS, TAB_METADATA } from "../../config/settings-schema";
 import { getCurrentThemeName, getSelectListTheme, getSettingsListTheme, theme } from "../../modes/theme/theme";
 import { AUTO_THINKING, type ConfiguredThinkingLevel } from "../../thinking";
 import { getTabBarTheme } from "../shared";
+import { buildBrowserItems, ModelBrowser, sortModelItems } from "./model-browser";
 import { bottomBorder, divider, row, topBorder } from "./overlay-box";
 import { handleInputOrEscape, PluginSettingsComponent } from "./plugin-settings";
 import { getSettingDef, getSettingsForTab, type SettingDef } from "./settings-defs";
 import { SnapcompactShapePreview } from "./snapcompact-shape-preview";
 import { getPreset } from "./status-line/presets";
+
+type ModelThresholdPath = "compaction.thresholdPercentByModel" | "compaction.thresholdTokensByModel";
+
+const MODEL_THRESHOLD_ADD = "__add";
+const MODEL_THRESHOLD_CLEAR_ALL = "__clear_all";
+const MODEL_THRESHOLD_USE_DEFAULT = "__default";
+const MODEL_THRESHOLD_CUSTOM_PERCENT = "__custom_percent";
+const MODEL_THRESHOLD_CUSTOM_TOKENS = "__custom_tokens";
+const MODEL_THRESHOLD_PERCENT_PREFIX = "percent:";
+
+const thresholdPercentOptions = getUi("compaction.thresholdPercent")?.options;
+const MODEL_THRESHOLD_PERCENT_OPTIONS: ReadonlyArray<SelectItem> = Array.isArray(thresholdPercentOptions)
+	? thresholdPercentOptions
+			.filter(option => option.value !== "default")
+			.map(option => ({
+				value: `${MODEL_THRESHOLD_PERCENT_PREFIX}${option.value}`,
+				label: option.label,
+				description: option.description,
+			}))
+	: [];
 
 /**
  * A submenu component for selecting from a list of options.
@@ -67,6 +92,7 @@ class TextInputSubmenu extends Container {
 		currentValue: string,
 		private readonly onSubmit: (value: string) => void,
 		private readonly onCancel: () => void,
+		emptyHint = "Clear field to unset",
 	) {
 		super();
 
@@ -84,7 +110,7 @@ class TextInputSubmenu extends Container {
 		this.#error = new Text("", 0, 0);
 		this.#input.onSubmit = value => {
 			try {
-				this.onSubmit(value); // empty string clears the setting
+				this.onSubmit(value);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
 				this.#error.setText(theme.fg("error", truncateToWidth(replaceTabs(message).replace(/[\r\n]+/g, " "), 100)));
@@ -93,7 +119,7 @@ class TextInputSubmenu extends Container {
 		this.addChild(this.#input);
 		this.addChild(new Spacer(1));
 		this.addChild(this.#error);
-		this.addChild(new Text(theme.fg("dim", "  Enter to save · Esc to cancel · Clear field to unset"), 0, 0));
+		this.addChild(new Text(theme.fg("dim", `  Enter to save · Esc to cancel · ${emptyHint}`), 0, 0));
 	}
 
 	handleInput(data: string): void {
@@ -326,6 +352,272 @@ class ProviderLimitsSubmenu extends Container {
 	}
 }
 
+export class ModelThresholdsSubmenu extends Container {
+	#selectList: SelectList | undefined;
+	#activeChild: Component | undefined;
+
+	constructor(
+		private readonly models: ReadonlyArray<Model>,
+		private readonly onChange: (path: ModelThresholdPath, value: Record<string, number>) => void,
+		private readonly onCancel: () => void,
+		private readonly requestRender?: () => void,
+	) {
+		super();
+		this.#showModelList();
+	}
+
+	#records(): { percent: Record<string, number>; tokens: Record<string, number> } {
+		return {
+			percent: normalizeModelThresholdRecord(settings.get("compaction.thresholdPercentByModel"), "percent"),
+			tokens: normalizeModelThresholdRecord(settings.get("compaction.thresholdTokensByModel"), "tokens"),
+		};
+	}
+
+	#write(path: ModelThresholdPath, value: Record<string, number>): void {
+		settings.set(path, value);
+		this.onChange(path, value);
+	}
+
+	#showModelList(): void {
+		this.clear();
+		this.#activeChild = undefined;
+		this.addChild(new Text(theme.bold(theme.fg("accent", "Per-Model Compaction Thresholds")), 0, 0));
+		this.addChild(new Spacer(1));
+		this.addChild(
+			new Text(
+				theme.fg("muted", "Choose an exact provider/model-id override. Per-model token limits take precedence."),
+				0,
+				0,
+			),
+		);
+		this.addChild(new Spacer(1));
+
+		const { percent, tokens } = this.#records();
+		const selectors = [...new Set([...Object.keys(percent), ...Object.keys(tokens)])].sort((a, b) =>
+			a.localeCompare(b),
+		);
+		const items: SelectItem[] = selectors.map(selector => ({
+			value: selector,
+			label: selector,
+			description:
+				tokens[selector] !== undefined ? `${tokens[selector]} tokens` : `${percent[selector]}% of context`,
+		}));
+		items.push({ value: MODEL_THRESHOLD_ADD, label: "Add model override…" });
+		if (selectors.length > 0) {
+			items.push({
+				value: MODEL_THRESHOLD_CLEAR_ALL,
+				label: "Clear all overrides",
+				description: "Remove every per-model threshold",
+			});
+		}
+
+		this.#selectList = new SelectList(items, Math.min(items.length, 12), getSelectListTheme());
+		this.#selectList.onSelect = item => {
+			if (item.value === MODEL_THRESHOLD_ADD) {
+				this.#showModelPicker();
+			} else if (item.value === MODEL_THRESHOLD_CLEAR_ALL) {
+				this.#write("compaction.thresholdPercentByModel", {});
+				this.#write("compaction.thresholdTokensByModel", {});
+				this.#showModelList();
+			} else {
+				this.#showEditor(item.value);
+			}
+			this.requestRender?.();
+		};
+		this.#selectList.onCancel = this.onCancel;
+		this.addChild(this.#selectList);
+		this.addChild(new Spacer(1));
+		this.addChild(new Text(theme.fg("dim", "  Enter to edit · Esc to go back"), 0, 0));
+	}
+
+	#showModelPicker(): void {
+		if (this.models.length === 0) {
+			this.#showRawSelectorInput();
+			return;
+		}
+
+		this.clear();
+		this.#selectList = undefined;
+		this.addChild(new Text(theme.bold(theme.fg("accent", "Add Model Override")), 0, 0));
+		this.addChild(new Spacer(1));
+		const browser = new ModelBrowser(settings, { showProvider: true });
+		const items = buildBrowserItems(this.models);
+		sortModelItems(items);
+		browser.setItems(items);
+		browser.setMaxVisible(10);
+		browser.onActivate = item => {
+			this.#showEditor(item.selector);
+			this.requestRender?.();
+		};
+		browser.onCancel = () => {
+			this.#showModelList();
+			this.requestRender?.();
+		};
+		this.#activeChild = browser;
+		this.addChild(browser);
+	}
+
+	#showRawSelectorInput(): void {
+		this.clear();
+		this.#selectList = undefined;
+		const input = new TextInputSubmenu(
+			"Add Model Override",
+			"Enter an exact provider/model-id selector.",
+			"",
+			value => {
+				const selector = value.trim();
+				if (selector === "") {
+					this.#showModelList();
+					this.requestRender?.();
+					return;
+				}
+				const separator = selector.indexOf("/");
+				if (separator <= 0 || separator === selector.length - 1) {
+					throw new Error("Model selector must be provider/model-id.");
+				}
+				this.#showEditor(selector);
+				this.requestRender?.();
+			},
+			() => {
+				this.#showModelList();
+				this.requestRender?.();
+			},
+			"Empty field returns to overrides",
+		);
+		this.#activeChild = input;
+		this.addChild(input);
+	}
+
+	#showEditor(selector: string): void {
+		this.clear();
+		this.#selectList = undefined;
+		const { percent, tokens } = this.#records();
+		let currentValue = MODEL_THRESHOLD_USE_DEFAULT;
+		if (tokens[selector] !== undefined) {
+			currentValue = MODEL_THRESHOLD_CUSTOM_TOKENS;
+		} else if (percent[selector] !== undefined) {
+			const preset = `${MODEL_THRESHOLD_PERCENT_PREFIX}${percent[selector]}`;
+			currentValue = MODEL_THRESHOLD_PERCENT_OPTIONS.some(option => option.value === preset)
+				? preset
+				: MODEL_THRESHOLD_CUSTOM_PERCENT;
+		}
+		const options: SelectItem[] = [
+			{
+				value: MODEL_THRESHOLD_USE_DEFAULT,
+				label: "Use default",
+				description: "Remove this model's percent and token overrides",
+			},
+			...MODEL_THRESHOLD_PERCENT_OPTIONS,
+			{ value: MODEL_THRESHOLD_CUSTOM_PERCENT, label: "Custom percent…" },
+			{ value: MODEL_THRESHOLD_CUSTOM_TOKENS, label: "Custom tokens…" },
+		];
+		const editor = new SelectSubmenu(
+			selector,
+			"Choose when this model should trigger compaction.",
+			options,
+			currentValue,
+			value => {
+				if (value === MODEL_THRESHOLD_USE_DEFAULT) {
+					this.#clearSelector(selector);
+					this.#showModelList();
+				} else if (value === MODEL_THRESHOLD_CUSTOM_PERCENT) {
+					this.#showCustomInput(selector, "percent");
+				} else if (value === MODEL_THRESHOLD_CUSTOM_TOKENS) {
+					this.#showCustomInput(selector, "tokens");
+				} else if (value.startsWith(MODEL_THRESHOLD_PERCENT_PREFIX)) {
+					const percentValue = Number(value.slice(MODEL_THRESHOLD_PERCENT_PREFIX.length));
+					this.#setThreshold(selector, "percent", percentValue);
+					this.#showModelList();
+				}
+				this.requestRender?.();
+			},
+			() => {
+				this.#showModelList();
+				this.requestRender?.();
+			},
+		);
+		this.#activeChild = editor;
+		this.addChild(editor);
+	}
+
+	#showCustomInput(selector: string, kind: "percent" | "tokens"): void {
+		this.clear();
+		this.#selectList = undefined;
+		const currentValue = this.#records()[kind][selector]?.toString() ?? "";
+		const input = new TextInputSubmenu(
+			kind === "percent" ? `Custom Percent: ${selector}` : `Custom Token Limit: ${selector}`,
+			kind === "percent" ? "Enter an integer from 1 to 99." : "Enter a positive integer.",
+			currentValue,
+			value => {
+				const trimmed = value.trim();
+				if (trimmed === "") {
+					this.#showEditor(selector);
+					this.requestRender?.();
+					return;
+				}
+				const parsed = Number(trimmed);
+				const threshold = normalizeModelThresholdValue(parsed, kind);
+				if (threshold === undefined || threshold !== parsed) {
+					throw new Error(
+						kind === "percent"
+							? "Percent must be an integer from 1 to 99."
+							: "Tokens must be a positive integer.",
+					);
+				}
+				this.#setThreshold(selector, kind, threshold);
+				this.#showModelList();
+				this.requestRender?.();
+			},
+			() => {
+				this.#showEditor(selector);
+				this.requestRender?.();
+			},
+			"Empty field returns to options",
+		);
+		this.#activeChild = input;
+		this.addChild(input);
+	}
+
+	#setThreshold(selector: string, kind: "percent" | "tokens", threshold: number): void {
+		const { percent, tokens } = this.#records();
+		if (kind === "percent") {
+			const nextPercent = validateModelThresholdRecord({ ...percent, [selector]: threshold }, "percent");
+			this.#write("compaction.thresholdPercentByModel", nextPercent);
+			if (tokens[selector] !== undefined) {
+				delete tokens[selector];
+				this.#write("compaction.thresholdTokensByModel", tokens);
+			}
+		} else {
+			const nextTokens = validateModelThresholdRecord({ ...tokens, [selector]: threshold }, "tokens");
+			this.#write("compaction.thresholdTokensByModel", nextTokens);
+			if (percent[selector] !== undefined) {
+				delete percent[selector];
+				this.#write("compaction.thresholdPercentByModel", percent);
+			}
+		}
+	}
+
+	#clearSelector(selector: string): void {
+		const { percent, tokens } = this.#records();
+		if (percent[selector] !== undefined) {
+			delete percent[selector];
+			this.#write("compaction.thresholdPercentByModel", percent);
+		}
+		if (tokens[selector] !== undefined) {
+			delete tokens[selector];
+			this.#write("compaction.thresholdTokensByModel", tokens);
+		}
+	}
+
+	handleInput(data: string): void {
+		if (this.#selectList) {
+			this.#selectList.handleInput(data);
+			return;
+		}
+		this.#activeChild?.handleInput?.(data);
+	}
+}
+
 let cachedSidebarWidth: number | undefined;
 /**
  * Split-sidebar width derived from every group name in the schema (not just
@@ -369,6 +661,8 @@ export interface SettingsRuntimeContext {
 	availableThemes: string[];
 	/** Provider/source ids shown in /model. */
 	providers: string[];
+	/** Models available to the session. */
+	models: ReadonlyArray<Model>;
 	/** Working directory for plugins tab */
 	cwd: string;
 	/** Active model (api + id); resolves what the snapcompact `auto` shape maps to. */
@@ -851,6 +1145,19 @@ export class SettingsSelectorComponent implements Component {
 					submenu: (_cv, done) => this.#createProviderLimitsInput(done),
 					changed,
 				};
+
+			case "modelThresholds": {
+				const count = this.#modelThresholdsCount();
+				const formatted = this.#formatModelThresholdsValue(count);
+				return {
+					id: def.path,
+					label: def.label,
+					description: def.description,
+					currentValue: formatted,
+					submenu: (_cv, done) => this.#createModelThresholdsInput(done),
+					changed: count > 0,
+				};
+			}
 		}
 	}
 
@@ -1015,6 +1322,26 @@ export class SettingsSelectorComponent implements Component {
 		);
 	}
 
+	#createModelThresholdsInput(done: (value?: string) => void): Container {
+		return new ModelThresholdsSubmenu(
+			this.context.models,
+			(path, value) => this.callbacks.onChange(path, value),
+			() => done(this.#formatModelThresholdsValue()),
+			this.context.requestRender,
+		);
+	}
+
+	#modelThresholdsCount(): number {
+		const percent = normalizeModelThresholdRecord(settings.get("compaction.thresholdPercentByModel"), "percent");
+		const tokens = normalizeModelThresholdRecord(settings.get("compaction.thresholdTokensByModel"), "tokens");
+		return new Set([...Object.keys(percent), ...Object.keys(tokens)]).size;
+	}
+
+	#formatModelThresholdsValue(count = this.#modelThresholdsCount()): string {
+		if (count === 0) return "None";
+		return count === 1 ? "1 model" : `${count} models`;
+	}
+
 	#formatProviderLimitsValue(value: unknown): string {
 		const limits = normalizeProviderMaxInFlightRequests(value);
 		const entries = Object.entries(limits).sort(([a], [b]) => a.localeCompare(b));
@@ -1055,6 +1382,10 @@ export class SettingsSelectorComponent implements Component {
 			}
 			if (path === "providers.maxInFlightRequests") {
 				parsed = validateProviderMaxInFlightRequests(parsed);
+			} else if (path === "compaction.thresholdPercentByModel") {
+				parsed = validateModelThresholdRecord(parsed, "percent");
+			} else if (path === "compaction.thresholdTokensByModel") {
+				parsed = validateModelThresholdRecord(parsed, "tokens");
 			}
 			settings.set(path, parsed as never);
 		} else if (typeof currentValue === "number") {
