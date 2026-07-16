@@ -2,7 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ModelThresholdsSubmenu } from "@oh-my-pi/pi-coding-agent/modes/components/settings-selector";
+import { SettingsSelectorComponent } from "@oh-my-pi/pi-coding-agent/modes/components/settings-selector";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/modes/theme/theme";
 
 const PERCENT_PATH = "compaction.thresholdPercentByModel";
@@ -12,14 +12,37 @@ beforeAll(async () => {
 	await initTheme();
 });
 
+let geometryStub: { restore(): void } | undefined;
+
 beforeEach(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true });
+	geometryStub = stubStdoutGeometry(120);
 });
 
 afterEach(() => {
 	resetSettingsForTest();
+	geometryStub?.restore();
+	geometryStub = undefined;
 });
+
+function stubStdoutGeometry(cols: number): { restore(): void } {
+	const rowsDesc = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+	const colsDesc = Object.getOwnPropertyDescriptor(process.stdout, "columns");
+	const rows = 40;
+	Object.defineProperty(process.stdout, "rows", { configurable: true, get: () => rows, set: () => {} });
+	Object.defineProperty(process.stdout, "columns", { configurable: true, get: () => cols, set: () => {} });
+	const restoreOne = (key: "rows" | "columns", desc: PropertyDescriptor | undefined) => {
+		if (desc) Object.defineProperty(process.stdout, key, desc);
+		else Object.defineProperty(process.stdout, key, { configurable: true, value: undefined, writable: true });
+	};
+	return {
+		restore() {
+			restoreOne("rows", rowsDesc);
+			restoreOne("columns", colsDesc);
+		},
+	};
+}
 
 function fakeModel(provider: string, id: string): Model {
 	return buildModel({
@@ -49,37 +72,48 @@ const ENTER = "\n";
 const ESC = "\x1b";
 
 interface Harness {
-	submenu: ModelThresholdsSubmenu;
 	changes: Array<{ path: string; value: Record<string, number> }>;
-	cancels: () => number;
 	text: () => string;
 	press: (...keys: string[]) => void;
 	type: (input: string) => void;
 }
 
-function createSubmenu(models: ReadonlyArray<Model> = MODELS): Harness {
+/**
+ * Drive the real settings component: search doubles as navigation, so typing
+ * the row label jumps to the per-model thresholds setting and Enter opens its
+ * editor in place. Everything below then exercises the same wiring the TUI uses.
+ */
+function openThresholds(models: ReadonlyArray<Model> = MODELS): Harness {
 	const changes: Array<{ path: string; value: Record<string, number> }> = [];
-	let cancelCount = 0;
-	const submenu = new ModelThresholdsSubmenu(
-		models,
-		(path, value) => changes.push({ path, value }),
-		() => {
-			cancelCount++;
+	const comp = new SettingsSelectorComponent(
+		{
+			availableThinkingLevels: [],
+			thinkingLevel: undefined,
+			availableThemes: ["dark"],
+			models,
+			providers: [],
+			cwd: process.cwd(),
+		},
+		{
+			onChange: (path, value) => changes.push({ path, value: value as Record<string, number> }),
+			onCancel: () => {},
 		},
 	);
 	const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, "");
-	return {
-		submenu,
+	const h: Harness = {
 		changes,
-		cancels: () => cancelCount,
-		text: () => submenu.render(100).map(strip).join("\n"),
+		text: () => comp.render(120).map(strip).join("\n"),
 		press: (...keys: string[]) => {
-			for (const key of keys) submenu.handleInput(key);
+			for (const key of keys) comp.handleInput(key);
 		},
 		type: (input: string) => {
-			for (const ch of input) submenu.handleInput(ch);
+			for (const ch of input) comp.handleInput(ch);
 		},
 	};
+	h.type("per-model compaction thresholds");
+	h.press(ENTER);
+	expect(h.text()).toContain("Add model override…");
+	return h;
 }
 
 function percentRecord(): Record<string, number> {
@@ -90,10 +124,10 @@ function tokensRecord(): Record<string, number> {
 	return settings.get(TOKENS_PATH) as Record<string, number>;
 }
 
-describe("ModelThresholdsSubmenu", () => {
+describe("SettingsSelectorComponent per-model thresholds", () => {
 	it("writes a percent preset through the model picker and clears the same selector's token override", () => {
 		settings.set(TOKENS_PATH, { "openai-codex/gpt-5.6-sol": 150000 });
-		const h = createSubmenu();
+		const h = openThresholds();
 
 		// Existing override renders with its token value (tokens win the description).
 		expect(h.text()).toContain("openai-codex/gpt-5.6-sol");
@@ -124,7 +158,7 @@ describe("ModelThresholdsSubmenu", () => {
 
 	it("writes custom tokens and clears the same selector's percent override", () => {
 		settings.set(PERCENT_PATH, { "openai/gpt-5.6-sol": 95 });
-		const h = createSubmenu();
+		const h = openThresholds();
 		expect(h.text()).toContain("95% of context");
 
 		// Open the configured selector (index 0). The 95 preset is pre-selected
@@ -147,7 +181,7 @@ describe("ModelThresholdsSubmenu", () => {
 			"anthropic/claude-sonnet-4": 120000,
 			"openai-codex/gpt-5.6-sol": 130000,
 		});
-		const h = createSubmenu();
+		const h = openThresholds();
 
 		// Both override kinds exist for anthropic, so tokens win and the editor
 		// pre-selects "Custom tokens…". One step down wraps to "Use default".
@@ -166,7 +200,7 @@ describe("ModelThresholdsSubmenu", () => {
 	it("clear-all empties both records", () => {
 		settings.set(PERCENT_PATH, { "anthropic/claude-sonnet-4": 50 });
 		settings.set(TOKENS_PATH, { "openai-codex/gpt-5.6-sol": 120000 });
-		const h = createSubmenu();
+		const h = openThresholds();
 
 		const listed = h.text();
 		expect(listed).toContain("anthropic/claude-sonnet-4");
@@ -186,7 +220,7 @@ describe("ModelThresholdsSubmenu", () => {
 	});
 
 	it("rejects invalid custom percent without writing", () => {
-		const h = createSubmenu();
+		const h = openThresholds();
 
 		h.press(ENTER);
 		h.type("openai-codex/gpt-5.6-sol");
@@ -205,7 +239,7 @@ describe("ModelThresholdsSubmenu", () => {
 
 	it("empty custom input returns to the editor without clearing another override kind", () => {
 		settings.set(TOKENS_PATH, { "openai-codex/gpt-5.6-sol": 150000 });
-		const h = createSubmenu();
+		const h = openThresholds();
 
 		h.press(ENTER);
 		// "Custom tokens…" is selected; one step up opens empty "Custom percent…".
@@ -221,7 +255,7 @@ describe("ModelThresholdsSubmenu", () => {
 	});
 
 	it("validates a raw selector when no models are available", () => {
-		const h = createSubmenu([]);
+		const h = openThresholds([]);
 
 		h.press(ENTER);
 		expect(h.text()).toContain("Enter an exact provider/model-id selector.");
@@ -237,7 +271,7 @@ describe("ModelThresholdsSubmenu", () => {
 
 	it("renders and edits a configured selector that is absent from the available models", () => {
 		settings.set(PERCENT_PATH, { "ghost-provider/retired-model": 42 });
-		const h = createSubmenu();
+		const h = openThresholds();
 
 		const listed = h.text();
 		expect(listed).toContain("ghost-provider/retired-model");
@@ -254,19 +288,21 @@ describe("ModelThresholdsSubmenu", () => {
 	});
 
 	it("normalizes malformed persisted record values out of the list without crashing", () => {
-		settings.set(PERCENT_PATH, {
+		const junkPercent = {
 			"bad/zero": 0,
 			"bad/over": 150,
 			"bad/nan": Number.NaN,
 			"bad/string": "high",
 			"good/percent": 55,
-		} as unknown as Record<string, number>);
-		settings.set(TOKENS_PATH, {
+		} as unknown as Record<string, number>;
+		const junkTokens = {
 			"bad/negative": -5,
 			"good/tokens": 90000.7,
-		} as unknown as Record<string, number>);
+		} as unknown as Record<string, number>;
+		settings.set(PERCENT_PATH, junkPercent);
+		settings.set(TOKENS_PATH, junkTokens);
 
-		const h = createSubmenu();
+		const h = openThresholds();
 		const listed = h.text();
 		expect(listed).toContain("good/percent");
 		expect(listed).toContain("55% of context");
@@ -284,7 +320,9 @@ describe("ModelThresholdsSubmenu", () => {
 		h.press(ENTER); // sorted: good/percent before good/tokens
 		expect(h.text()).toContain("good/percent");
 		h.press(ESC); // editor cancels back to the list without writing
-		expect(h.cancels()).toBe(0);
 		expect(h.text()).toContain("good/percent");
+		// Browsing and cancelling never rewrites the records: the raw junk persists.
+		expect(percentRecord()).toEqual(junkPercent);
+		expect(tokensRecord()).toEqual(junkTokens);
 	});
 });
