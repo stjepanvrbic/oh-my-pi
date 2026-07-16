@@ -352,7 +352,7 @@ class ProviderLimitsSubmenu extends Container {
 	}
 }
 
-export class ModelThresholdsSubmenu extends Container {
+class ModelThresholdsSubmenu extends Container {
 	#selectList: SelectList | undefined;
 	#activeChild: Component | undefined;
 
@@ -1382,10 +1382,6 @@ export class SettingsSelectorComponent implements Component {
 			}
 			if (path === "providers.maxInFlightRequests") {
 				parsed = validateProviderMaxInFlightRequests(parsed);
-			} else if (path === "compaction.thresholdPercentByModel") {
-				parsed = validateModelThresholdRecord(parsed, "percent");
-			} else if (path === "compaction.thresholdTokensByModel") {
-				parsed = validateModelThresholdRecord(parsed, "tokens");
 			}
 			settings.set(path, parsed as never);
 		} else if (typeof currentValue === "number") {
