@@ -7,6 +7,12 @@
 - Added per-model compaction threshold overrides: `compaction.thresholdPercentByModel` and `compaction.thresholdTokensByModel` map exact `provider/model-id` selectors to a percent (1-99) or token count, taking precedence over the global thresholds (per-model tokens > per-model percent > global tokens > global percent); manageable via the new Per-Model Thresholds editor in `/settings`
 
 ## [17.0.1] - 2026-07-16
+## [17.0.7] - 2026-07-21
+
+### Fixed
+
+- Fixed Portkey/gateway custom models whose ids start with `@` (e.g. `@modal/GLM-5-2-FP8`) being rewritten to unrelated bundled wire ids (e.g. `glm-5-2`), which caused `400` responses requiring `x-portkey-config` or `x-portkey-provider`.
+
 ## [17.0.6] - 2026-07-20
 
 - Fixed failed plan-mode exits leaving the session on the restored execution model while plan mode remained active and silently changing ambient `xd://` tool presentation; rollback now restores the plan model, thinking level, and exact top-level-versus-mounted tool partition so exit can be retried safely ([#6013](https://github.com/can1357/oh-my-pi/pull/6013)).
