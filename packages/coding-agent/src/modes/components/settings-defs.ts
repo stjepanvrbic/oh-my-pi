@@ -66,6 +66,7 @@ export interface SubmenuSettingDef extends BaseSettingDef {
 
 export interface TextInputSettingDef extends BaseSettingDef {
 	type: "text";
+	secret: boolean;
 }
 
 export interface ProviderLimitsSettingDef extends BaseSettingDef {
@@ -76,13 +77,21 @@ export interface ModelThresholdsSettingDef extends BaseSettingDef {
 	type: "modelThresholds";
 }
 
+/** Array-of-enum setting edited as a toggle list; `ordered` lists render positions and support reordering. */
+export interface MultiSelectSettingDef extends BaseSettingDef {
+	type: "multiselect";
+	options: OptionList;
+	ordered: boolean;
+}
+
 export type SettingDef =
 	| BooleanSettingDef
 	| EnumSettingDef
 	| SubmenuSettingDef
 	| TextInputSettingDef
 	| ProviderLimitsSettingDef
-	| ModelThresholdsSettingDef;
+	| ModelThresholdsSettingDef
+	| MultiSelectSettingDef;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Condition Functions
@@ -121,6 +130,13 @@ const CONDITIONS: Record<string, () => boolean> = {
 	autoThinkingActive: () => {
 		try {
 			return Settings.instance.get("defaultThinkingLevel") === "auto";
+		} catch {
+			return false;
+		}
+	},
+	usageAwareFallbackEnabled: () => {
+		try {
+			return Settings.instance.get("retry.usageAwareFallback") === true;
 		} catch {
 			return false;
 		}
@@ -181,13 +197,20 @@ function pathToSettingDef(path: SettingPath): SettingDef | null {
 		if (options) {
 			return { ...base, type: "submenu", options };
 		}
-		return { ...base, type: "text" };
+		return { ...base, type: "text", secret: ui.secret === true };
+	}
+
+	if (schemaType === "array") {
+		// Arrays without declared options stay config-file only (free-form lists
+		// like extension paths have no finite choice set to toggle).
+		if (!options || options === "runtime") return null;
+		return { ...base, type: "multiselect", options, ordered: ui.ordered === true };
 	}
 
 	if (schemaType === "record") {
 		if (path === "providers.maxInFlightRequests") return { ...base, type: "providerLimits" };
 		if (path === "compaction.thresholdPercentByModel") return { ...base, type: "modelThresholds" };
-		return { ...base, type: "text" };
+		return { ...base, type: "text", secret: false };
 	}
 
 	return null;
