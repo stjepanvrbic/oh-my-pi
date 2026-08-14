@@ -280,12 +280,12 @@ export interface AgentOptions {
 	/**
 	 * Optional rewrite of Cursor exec-channel tool results. May return a Promise.
 	 *
-	 * The Agent reserves the original result in its Cursor result buffer first,
+	 * The Agent reserves the original result in its provider result buffer first,
 	 * then awaits this hook and patches the reserved entry in place. That keeps
 	 * the call paired even if `message_end` arrives while the Promise is still
-	 * pending, and `#emitCursorSplitAssistantMessage` waits for any transformer
-	 * still in flight before persisting, so a late rewrite is not lost. A
-	 * rejecting transformer is swallowed and the reserved payload stands in.
+	 * pending, and `#emitAssistantMessageWithProviderResults` waits for any
+	 * transformer still in flight before persisting, so a late rewrite is not
+	 * lost. A rejecting transformer is swallowed and the reserved payload stands in.
 	 * Hosts that only pass `cursorExecHandlers` (the coding-agent path) never
 	 * hit this hook.
 	 */
@@ -338,8 +338,8 @@ export interface AgentPromptOptions {
 	toolChoice?: ToolChoice;
 }
 
-/** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
-interface CursorToolResultEntry {
+/** Buffered provider-executed tool result waiting to be emitted after the assistant message. */
+interface ProviderToolResultEntry {
 	toolResult: ToolResultMessage;
 	/**
 	 * Set while an async `cursorOnToolResult` transformer is still running for
@@ -429,8 +429,12 @@ export class Agent {
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
 	#beforeModelCallHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
 
-	/** Buffered Cursor tool results with text length at time of call (for correct ordering) */
-	#cursorToolResultBuffer: CursorToolResultEntry[] = [];
+	/**
+	 * Results for tool calls the provider executed itself, reserved in arrival
+	 * order and drained right after the assistant message closes so replay sees
+	 * (assistant with interleaved toolCall blocks) → results.
+	 */
+	#providerToolResultBuffer: ProviderToolResultEntry[] = [];
 
 	streamFn: StreamFn;
 	getApiKey?: (model: Model) => Promise<ApiKey | undefined> | ApiKey | undefined;
@@ -1291,8 +1295,8 @@ export class Agent {
 		this.#state.streamMessage = null;
 		this.#state.error = undefined;
 
-		// Clear Cursor tool result buffer at start of each run
-		this.#cursorToolResultBuffer = [];
+		// Clear the provider-executed tool result buffer at start of each run
+		this.#providerToolResultBuffer = [];
 
 		const reasoning = this.#state.thinkingLevel;
 
@@ -1305,7 +1309,7 @@ export class Agent {
 		// Installed unconditionally. Both `cursorExecHandlers` and
 		// `cursorOnToolResult` are optional, but the Cursor provider resolves
 		// native todo calls server-side and synthesizes exec blocks regardless,
-		// marking both `kCursorExecResolved` — `agent-loop.ts` then emits no
+		// marking both `kProviderResolved` — `agent-loop.ts` then emits no
 		// placeholder result for them. The provider always offers a paired result
 		// for those blocks (its todo fallback, and every `resolveExecHandler`
 		// exit including the no-handler one), but only through this sink: without
@@ -1316,7 +1320,7 @@ export class Agent {
 		const cursorOnToolResult = async (message: ToolResultMessage) => {
 			// Cursor executes tools server-side during streaming. We buffer each
 			// toolResult and emit them right after the assistant message closes
-			// (see `#emitCursorSplitAssistantMessage`), so replay receives
+			// (see `#emitAssistantMessageWithProviderResults`), so replay receives
 			// (assistant with interleaved toolCall blocks) → results.
 			//
 			// The entry is reserved SYNCHRONOUSLY, before awaiting the optional
@@ -1327,12 +1331,12 @@ export class Agent {
 			// block as dangling on replay.
 			//
 			// The transformer's in-flight promise is recorded on the entry so the
-			// drain can await it (`#emitCursorSplitAssistantMessage`). Without
-			// that, a transformer resolving after the swap would patch a detached
-			// object while the persisted result kept the original payload — the
-			// rewrite silently lost.
-			const entry: CursorToolResultEntry = { toolResult: message };
-			this.#cursorToolResultBuffer.push(entry);
+			// drain can await it (`#emitAssistantMessageWithProviderResults`).
+			// Without that, a transformer resolving after the swap would patch a
+			// detached object while the persisted result kept the original payload
+			// — the rewrite silently lost.
+			const entry: ProviderToolResultEntry = { toolResult: message };
+			this.#providerToolResultBuffer.push(entry);
 			const transform = this.#cursorOnToolResult;
 			if (transform) {
 				const pending = (async () => {
@@ -1346,6 +1350,37 @@ export class Agent {
 				entry.pending = undefined;
 			}
 			return entry.toolResult;
+		};
+
+		// Live progress for a provider-executed call. `agent-loop.ts` emits no
+		// execution events for a `kProviderResolved` block, so this is the only
+		// source of `tool_execution_update` for it; the native card was already
+		// created from the streamed `toolCall` block.
+		const onProviderToolUpdate: SimpleStreamOptions["onProviderToolUpdate"] = update => {
+			this.#emit({
+				type: "tool_execution_update",
+				toolCallId: update.toolCallId,
+				toolName: update.toolName,
+				args: this.#streamedToolCallArguments(update.toolCallId),
+				partialResult: update.partialResult,
+			});
+		};
+
+		// Completion for a provider-executed call: settle the card now, persist
+		// the paired result when the assistant message closes. The entry is
+		// reserved BEFORE emitting so a listener that synchronously drives the
+		// turn to `message_end` still finds it. A completion that outruns its
+		// streamed card is held by the renderer's orphan map and attached when
+		// the block arrives, so emitting early is safe.
+		const onProviderToolResult: SimpleStreamOptions["onProviderToolResult"] = result => {
+			this.#providerToolResultBuffer.push({ toolResult: result });
+			this.#emit({
+				type: "tool_execution_end",
+				toolCallId: result.toolCallId,
+				toolName: result.toolName,
+				result: { content: result.content, details: result.details },
+				isError: result.isError,
+			});
 		};
 
 		let claimedToolChoice: ToolChoice | undefined;
@@ -1427,6 +1462,8 @@ export class Agent {
 					: undefined,
 			cursorExecHandlers: this.#cursorExecHandlers,
 			cursorOnToolResult,
+			onProviderToolUpdate,
+			onProviderToolResult,
 			cwd: this.#cwd,
 			getCwd: this.#cwdResolver,
 			transformToolCallArguments: this.#transformToolCallArguments,
@@ -1518,11 +1555,11 @@ export class Agent {
 
 					case "message_end":
 						partial = null;
-						// Check if this is an assistant message with buffered Cursor tool results.
-						// If so, split the message to emit tool results at the correct position.
-						if (event.message.role === "assistant" && this.#cursorToolResultBuffer.length > 0) {
-							await this.#emitCursorSplitAssistantMessage(event.message as AssistantMessage);
-							continue; // Skip default emit - split method handles everything
+						// Provider-executed tool results are persisted immediately after
+						// the assistant message they belong to closes.
+						if (event.message.role === "assistant" && this.#providerToolResultBuffer.length > 0) {
+							await this.#emitAssistantMessageWithProviderResults(event.message as AssistantMessage);
+							continue; // Skip default emit - the drain handles everything
 						}
 						this.#state.streamMessage = null;
 						this.appendMessage(event.message);
@@ -1578,18 +1615,19 @@ export class Agent {
 			const shouldEmitVisibleError = !stoppedForAbort;
 			const assistantPartial = partial?.role === "assistant" ? partial : undefined;
 			const hadAssistantStart = assistantPartial !== undefined;
-			// Same contract as the normal drain in `#emitCursorSplitAssistantMessage`:
-			// a transformer still in flight must be awaited before the payload is
-			// snapshotted, or its rewrite patches an entry this catch path already
-			// detached and the original is persisted instead. A provider error is
-			// exactly when a transform is most likely to be mid-flight.
-			const pendingTransforms = this.#cursorToolResultBuffer
+			// Same contract as the normal drain in
+			// `#emitAssistantMessageWithProviderResults`: a transformer still in
+			// flight must be awaited before the payload is snapshotted, or its
+			// rewrite patches an entry this catch path already detached and the
+			// original is persisted instead. A provider error is exactly when a
+			// transform is most likely to be mid-flight.
+			const pendingTransforms = this.#providerToolResultBuffer
 				.filter(entry => entry.pending !== undefined)
 				.map(entry => entry.pending);
 			if (pendingTransforms.length > 0) await Promise.all(pendingTransforms);
-			const bufferedCursorResults = this.#cursorToolResultBuffer.map(({ toolResult }) => toolResult);
+			const bufferedProviderResults = this.#providerToolResultBuffer.map(({ toolResult }) => toolResult);
 			const retainedToolCallIds = new Set(completedToolCallIds);
-			for (const { toolCallId } of bufferedCursorResults) retainedToolCallIds.add(toolCallId);
+			for (const { toolCallId } of bufferedProviderResults) retainedToolCallIds.add(toolCallId);
 			const errorMsg: AssistantMessage =
 				shouldEmitVisibleError && assistantPartial
 					? {
@@ -1633,9 +1671,9 @@ export class Agent {
 				this.#state.error = errorMessage;
 				this.#emit({ type: "message_end", message: errorMsg });
 				const toolResults: ToolResultMessage[] = [];
-				this.#cursorToolResultBuffer = [];
-				const bufferedCursorToolCallIds = new Set(bufferedCursorResults.map(({ toolCallId }) => toolCallId));
-				for (const toolResult of bufferedCursorResults) {
+				this.#providerToolResultBuffer = [];
+				const bufferedProviderToolCallIds = new Set(bufferedProviderResults.map(({ toolCallId }) => toolCallId));
+				for (const toolResult of bufferedProviderResults) {
 					this.appendMessage(toolResult);
 					this.#emit({ type: "message_start", message: toolResult });
 					this.#emit({ type: "message_end", message: toolResult });
@@ -1643,7 +1681,7 @@ export class Agent {
 				}
 				for (const block of errorMsg.content) {
 					if (block.type !== "toolCall") continue;
-					if (bufferedCursorToolCallIds.has(block.id)) continue;
+					if (bufferedProviderToolCallIds.has(block.id)) continue;
 					const toolResult = createSyntheticToolResultMessage(block, "error", errorMessage);
 					this.#emit({
 						type: "tool_execution_start",
@@ -1705,26 +1743,38 @@ export class Agent {
 	}
 
 	/**
-	 * Emit a Cursor assistant message with buffered exec-channel toolResults.
+	 * Arguments of a streaming `toolCall` block, for live events about a call the
+	 * provider owns. Empty when the completion outran its streamed block — the
+	 * renderer holds such a completion until the block arrives, and the ACP
+	 * mapper degrades to a location-less update rather than dropping it.
+	 */
+	#streamedToolCallArguments(toolCallId: string): Record<string, unknown> {
+		const message = this.#state.streamMessage;
+		if (!message || message.role !== "assistant") return {};
+		for (const block of message.content) {
+			if (block.type === "toolCall" && block.id === toolCallId) {
+				return block.arguments as Record<string, unknown>;
+			}
+		}
+		return {};
+	}
+
+	/**
+	 * Persist an assistant message together with the results of the tool calls
+	 * the provider executed itself.
 	 *
-	 * Since the Cursor provider now synthesizes `toolCall` content blocks at the
-	 * point each exec tool starts (issue #4348), the assistant message content
+	 * A provider that resolves tools itself synthesizes its `toolCall` content
+	 * blocks at the point each call starts, so the assistant message content
 	 * already interleaves text/thinking with toolCall blocks in execution order.
 	 * We emit the message as-is and let the buffered toolResults follow — the
 	 * transcript rebuild in `renderSessionContext` pairs them by `toolCallId`.
-	 *
-	 * Historical note: this used to split the assistant message at
-	 * `textLengthAtCall` to interpose toolResults between preamble and
-	 * continuation. That workaround existed because native cursor tools had no
-	 * toolCall blocks; it also copied `preambleText` into every text block on
-	 * multi-text turns, producing duplicated text on replay.
 	 */
-	async #emitCursorSplitAssistantMessage(assistantMessage: AssistantMessage): Promise<void> {
-		// Snapshot and detach immediately so a still-pending `cursorOnToolResult`
-		// cannot push into a drained buffer. Entries already reserved stay paired
-		// with their toolCall.
-		const buffer = this.#cursorToolResultBuffer;
-		this.#cursorToolResultBuffer = [];
+	async #emitAssistantMessageWithProviderResults(assistantMessage: AssistantMessage): Promise<void> {
+		// Snapshot and detach immediately so a still-pending result sink cannot
+		// push into a drained buffer. Entries already reserved stay paired with
+		// their toolCall.
+		const buffer = this.#providerToolResultBuffer;
+		this.#providerToolResultBuffer = [];
 
 		// Await any transformer still running for a reserved entry before reading
 		// its payload. The provider dispatches with `void handleServerMessage(…)`,

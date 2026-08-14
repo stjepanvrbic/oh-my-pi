@@ -52,11 +52,14 @@ const STARTUP_MODEL_CACHE_PROVIDER_IDS: readonly string[] = [
 const LOCAL_PROVIDER_PLACEHOLDERS = new Set<string>(["llama-cpp-local", "lm-studio-local", "vllm-local"]);
 
 /**
- * Hard bound for extension-provided fetchDynamicModels to prevent indefinite hangs
- * during runtime provider discovery. Uses a cancellable manual timer (not AbortSignal.timeout)
+ * Default hard bound for extension-provided fetchDynamicModels to prevent indefinite
+ * hangs during runtime provider discovery. Overridable per provider via
+ * `dynamicModelsTimeoutMs`. Uses a cancellable manual timer (not AbortSignal.timeout)
  * so a successful fast path does not leave an armed timeout signal for concurrent GC.
  */
 const RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS = 15_000;
+/** Default cache TTL for extension-provided dynamic catalogs; `dynamicModelsCacheTtlMs` overrides. */
+const RUNTIME_DYNAMIC_MODELS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 // Built-in discovery preflight mirror of the catalog model-manager's private
 // cache timings (model-manager.ts: DEFAULT_CACHE_TTL_MS / NON_AUTHORITATIVE_RETRY_MS).
 // Built-in descriptors never override cacheTtlMs, so agreeing with these values
@@ -522,7 +525,8 @@ interface ModelPatch {
 	supportsTools?: boolean;
 	cost?: Partial<Model<Api>["cost"]>;
 	contextWindow?: number;
-	maxTokens?: number;
+	/** Explicit `null` means the provider owns its output cap; no host default applies. */
+	maxTokens?: number | null;
 	omitMaxOutputTokens?: boolean;
 	headers?: Record<string, string>;
 	compat?: ModelSpec<Api>["compat"];
@@ -713,7 +717,12 @@ function finalizeCustomModel(model: CustomModelOverlay, options: CustomModelBuil
 		...(supportsTools !== undefined ? { supportsTools } : {}),
 		cost,
 		contextWindow: resolvedModel.contextWindow ?? reference?.contextWindow ?? (options.useDefaults ? 128000 : null),
-		maxTokens: resolvedModel.maxTokens ?? reference?.maxTokens ?? (options.useDefaults ? 16384 : null),
+		// An explicit `null` is a decision, not an omission: keep it instead of
+		// falling through to the reference or the generic default.
+		maxTokens:
+			resolvedModel.maxTokens !== undefined
+				? resolvedModel.maxTokens
+				: (reference?.maxTokens ?? (options.useDefaults ? 16384 : null)),
 		headers: resolvedModel.headers,
 		omitMaxOutputTokens: resolvedModel.omitMaxOutputTokens ?? reference?.omitMaxOutputTokens,
 		compat: mergeCompat(reference?.compatConfig, resolvedModel.compat),
@@ -1051,7 +1060,8 @@ export class ModelRegistry {
 	 * other providers are preserved. No-op when no runtime providers are registered.
 	 *
 	 * Drives the same SQLite model cache as built-in providers, so the default
-	 * `online-if-uncached` strategy fetches at most once per cache TTL (24 h).
+	 * `online-if-uncached` strategy fetches at most once per that provider's
+	 * `dynamicModelsCacheTtlMs` (24 h unless overridden; `0` refetches every startup).
 	 */
 	async refreshRuntimeProviders(strategy: ModelRefreshStrategy = "online-if-uncached"): Promise<void> {
 		if (this.#runtimeModelManagers.size === 0) {
@@ -2661,14 +2671,13 @@ export class ModelRegistry {
 				providerId: providerName as Parameters<typeof createModelManager>[0]["providerId"],
 				staticModels: [],
 				cacheDbPath: this.#cacheDbPath,
-				cacheTtlMs: 24 * 60 * 60 * 1000,
+				cacheTtlMs: config.dynamicModelsCacheTtlMs ?? RUNTIME_DYNAMIC_MODELS_CACHE_TTL_MS,
 				dynamicModelsAuthoritative: true,
 				fetchDynamicModels: async () => {
 					const apiKey = await this.#peekApiKeyForProvider(providerName);
 					const resolvedKey = isAuthenticated(apiKey) ? apiKey : undefined;
-					const modelDefs = await withRuntimeDynamicModelsTimeout(RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS, () =>
-						fetcher(resolvedKey),
-					);
+					const timeoutMs = config.dynamicModelsTimeoutMs ?? RUNTIME_DYNAMIC_MODEL_FETCH_TIMEOUT_MS;
+					const modelDefs = await withRuntimeDynamicModelsTimeout(timeoutMs, () => fetcher(resolvedKey));
 					const results: Model<Api>[] = [];
 					for (const modelDef of modelDefs) {
 						const overlay = buildCustomModelOverlay(
@@ -2794,12 +2803,16 @@ export interface ProviderConfigInput {
 	/**
 	 * Async factory that fetches the live model list from the provider endpoint.
 	 * When present, the result is run through the same SQLite model-cache as
-	 * built-in providers (keyed by provider name, default 24 h TTL).
+	 * built-in providers (keyed by provider name; TTL from `dynamicModelsCacheTtlMs`).
 	 * The factory receives the resolved API key (undefined when unauthenticated).
 	 */
 	fetchDynamicModels?: (
 		apiKey: string | undefined,
 	) => Promise<readonly NonNullable<ProviderConfigInput["models"]>[number][]>;
+	/** Cache TTL for {@link fetchDynamicModels} results; `0` rediscovers every startup. Default 24 h. */
+	dynamicModelsCacheTtlMs?: number;
+	/** Hard timeout for a {@link fetchDynamicModels} call. Default 15 s. */
+	dynamicModelsTimeoutMs?: number;
 	models?: Array<{
 		id: string;
 		name: string;
@@ -2811,7 +2824,8 @@ export interface ProviderConfigInput {
 		supportsTools?: boolean;
 		cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
 		contextWindow: number;
-		maxTokens: number;
+		/** `null` leaves the output cap to the provider; no host default is applied. */
+		maxTokens: number | null;
 		headers?: Record<string, string>;
 		compat?: ModelSpec<Api>["compat"];
 		contextPromotionTarget?: string;

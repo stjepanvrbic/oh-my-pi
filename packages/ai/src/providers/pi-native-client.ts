@@ -48,6 +48,8 @@ const NON_WIRE_KEYS = new Set<keyof SimpleStreamOptions>([
 	"execHandlers",
 	"cursorExecHandlers",
 	"cursorOnToolResult",
+	"onProviderToolUpdate",
+	"onProviderToolResult",
 	"providerSessionState",
 ]);
 const PI_NATIVE_STREAM_IDLE_TIMEOUT_ERROR = "pi-native stream stalled while waiting for the next event";

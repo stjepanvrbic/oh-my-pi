@@ -1413,10 +1413,19 @@ export interface ProviderConfig {
 	/**
 	 * Async factory that fetches the live model list from the provider endpoint.
 	 * Runs through the same SQLite model-cache as built-in providers (keyed by
-	 * provider name, default 24 h TTL). Receives the resolved API key (undefined
-	 * when unauthenticated). Mutually exclusive with `models`.
+	 * provider name; TTL from `dynamicModelsCacheTtlMs`). Receives the resolved
+	 * API key (undefined when unauthenticated). Mutually exclusive with `models`.
 	 */
 	fetchDynamicModels?: (apiKey: string | undefined) => Promise<readonly ProviderModelConfig[]>;
+	/**
+	 * Cache TTL for `fetchDynamicModels` results. Default 24 h. Use `0` to
+	 * rediscover on every startup — appropriate when the catalog reflects local
+	 * state (installed CLI version, account entitlements) rather than a stable
+	 * remote list.
+	 */
+	dynamicModelsCacheTtlMs?: number;
+	/** Hard timeout for a `fetchDynamicModels` call. Default 15 s. */
+	dynamicModelsTimeoutMs?: number;
 }
 
 /** Configuration for a model within a provider. */
@@ -1439,8 +1448,11 @@ export interface ProviderModelConfig {
 	premiumMultiplier?: number;
 	/** Maximum context window size in tokens. */
 	contextWindow: number;
-	/** Maximum output tokens. */
-	maxTokens: number;
+	/**
+	 * Maximum output tokens, or `null` when the provider owns its own output cap
+	 * and the host must not impose one.
+	 */
+	maxTokens: number | null;
 	/** Custom headers for this model. */
 	headers?: Record<string, string>;
 	/** OpenAI compatibility settings. */

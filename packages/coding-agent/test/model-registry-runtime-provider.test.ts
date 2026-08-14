@@ -389,6 +389,127 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(registry.find("hanging-runtime-provider", "any-model")).toBeUndefined();
 	});
 
+	test("registerProvider honors dynamicModelsTimeoutMs instead of the 15s default", async () => {
+		vi.useFakeTimers();
+		const hangingFetch = Promise.withResolvers<readonly NonNullable<ProviderConfigInput["models"]>[number][]>();
+		registry.registerProvider(
+			"slow-runtime-provider",
+			{
+				baseUrl: "https://runtime.example.com/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				dynamicModelsTimeoutMs: 60_000,
+				fetchDynamicModels: () => hangingFetch.promise,
+			},
+			"ext://runtime",
+		);
+
+		const baselineTimers = vi.getTimerCount();
+		let settled = false;
+		const refresh = registry.refreshRuntimeProviders("online").then(() => {
+			settled = true;
+		});
+
+		await drainMicrotasksUntil(
+			() => vi.getTimerCount() > baselineTimers,
+			"dynamic fetch timeout timer was not armed",
+		);
+		// Well past the 15s default bound: the per-provider override must still be pending.
+		vi.advanceTimersByTime(59_999);
+		for (let i = 0; i < 100; i++) await Promise.resolve();
+		expect(settled).toBe(false);
+		vi.advanceTimersByTime(1);
+		await refresh;
+		expect(settled).toBe(true);
+	});
+
+	test("registerProvider honors dynamicModelsCacheTtlMs across startups", async () => {
+		let defaultTtlFetches = 0;
+		let zeroTtlFetches = 0;
+		const registerBoth = (target: ModelRegistry): void => {
+			target.registerProvider(
+				"default-ttl-provider",
+				{
+					baseUrl: "https://runtime.example.com/v1",
+					apiKey: "RUNTIME_KEY",
+					api: "openai-completions",
+					fetchDynamicModels: async () => {
+						defaultTtlFetches++;
+						return [{ ...baseModel, id: "default-ttl-model" }];
+					},
+				},
+				"ext://runtime",
+			);
+			target.registerProvider(
+				"zero-ttl-provider",
+				{
+					baseUrl: "https://runtime.example.com/v1",
+					apiKey: "RUNTIME_KEY",
+					api: "openai-completions",
+					dynamicModelsCacheTtlMs: 0,
+					fetchDynamicModels: async () => {
+						zeroTtlFetches++;
+						return [{ ...baseModel, id: "zero-ttl-model" }];
+					},
+				},
+				"ext://runtime",
+			);
+		};
+
+		registerBoth(registry);
+		await registry.refreshRuntimeProviders("online-if-uncached");
+		expect(defaultTtlFetches).toBe(1);
+		expect(zeroTtlFetches).toBe(1);
+
+		// Second startup shares the SQLite model cache under tempDir.
+		const restarted = new ModelRegistry(authStorage, modelsJsonPath, { fetch: offlineFetch });
+		registerBoth(restarted);
+		await restarted.refreshRuntimeProviders("online-if-uncached");
+
+		expect(defaultTtlFetches).toBe(1);
+		expect(zeroTtlFetches).toBe(2);
+		expect(restarted.find("zero-ttl-provider", "zero-ttl-model")).toBeDefined();
+		expect(restarted.find("default-ttl-provider", "default-ttl-model")).toBeDefined();
+	});
+
+	test("refreshRuntimeProviders keeps an explicit dynamic maxTokens: null", async () => {
+		registry.registerProvider(
+			"provider-capped-provider",
+			{
+				baseUrl: "https://runtime.example.com/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				fetchDynamicModels: async () => [
+					{ ...baseModel, id: "provider-capped-model", maxTokens: null },
+					{ ...baseModel, id: "host-capped-model", maxTokens: 4096 },
+				],
+			},
+			"ext://runtime",
+		);
+
+		await registry.refreshRuntimeProviders("online");
+
+		// null is the provider's decision to own its output cap; 16384 would be the
+		// generic default leaking back in.
+		expect(registry.find("provider-capped-provider", "provider-capped-model")?.maxTokens).toBeNull();
+		expect(registry.find("provider-capped-provider", "host-capped-model")?.maxTokens).toBe(4096);
+	});
+
+	test("registerProvider keeps an explicit static maxTokens: null", () => {
+		registry.registerProvider(
+			"static-null-provider",
+			{
+				baseUrl: "https://runtime.example.com/v1",
+				apiKey: "RUNTIME_KEY",
+				api: "openai-completions",
+				models: [{ ...baseModel, id: "static-null-model", maxTokens: null }],
+			},
+			"ext://runtime",
+		);
+
+		expect(registry.find("static-null-provider", "static-null-model")?.maxTokens).toBeNull();
+	});
+
 	test("registerProvider preserves explicit thinking and backfills wire facts", () => {
 		const config: ProviderConfigInput = {
 			baseUrl: "https://runtime.example.com/v1",

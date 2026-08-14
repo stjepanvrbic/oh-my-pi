@@ -3,7 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, AgentBusyError, type AgentEvent, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { SimpleStreamOptions, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { kProviderResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createAssistantMessage } from "./helpers";
 
@@ -741,7 +741,7 @@ describe("Agent", () => {
 			id: "cursor-tool-1",
 			name: "shell",
 			arguments: { command: "pwd" },
-			[kCursorExecResolved]: true,
+			[kProviderResolved]: true,
 		};
 		const started = createAssistantMessage([toolCall]);
 		const realToolResult: ToolResultMessage = {
@@ -790,7 +790,7 @@ describe("Agent", () => {
 			id: "cursor-tool-err",
 			name: "shell",
 			arguments: { command: "pwd" },
-			[kCursorExecResolved]: true,
+			[kProviderResolved]: true,
 		};
 		const started = createAssistantMessage([toolCall]);
 		const realToolResult: ToolResultMessage = {
@@ -838,7 +838,7 @@ describe("Agent", () => {
 	it("buffers a Cursor result even with neither exec handlers nor a transformer", async () => {
 		// Both options are optional, but the Cursor provider resolves its native
 		// tools server-side regardless and marks those blocks
-		// `kCursorExecResolved`, so `agent-loop.ts` emits no placeholder for them.
+		// `kProviderResolved`, so `agent-loop.ts` emits no placeholder for them.
 		// Without a result sink the provider's own fallback result is dropped and
 		// the assistant block is left unpaired — `buildSessionContext` then strips
 		// the whole interaction on replay.
@@ -848,7 +848,7 @@ describe("Agent", () => {
 			id: "cursor-tool-bare",
 			name: "todo",
 			arguments: { todos: [] },
-			[kCursorExecResolved]: true,
+			[kProviderResolved]: true,
 		};
 		const started = createAssistantMessage([toolCall]);
 		const realToolResult: ToolResultMessage = {
@@ -893,7 +893,7 @@ describe("Agent", () => {
 			id: "cursor-tool-slow",
 			name: "shell",
 			arguments: { command: "pwd" },
-			[kCursorExecResolved]: true,
+			[kProviderResolved]: true,
 		};
 		const started = createAssistantMessage([toolCall]);
 		const realToolResult: ToolResultMessage = {
@@ -945,7 +945,7 @@ describe("Agent", () => {
 			id: "cursor-tool-late",
 			name: "shell",
 			arguments: { command: "pwd" },
-			[kCursorExecResolved]: true,
+			[kProviderResolved]: true,
 		};
 		const started = createAssistantMessage([toolCall]);
 		const realToolResult: ToolResultMessage = {
@@ -998,6 +998,265 @@ describe("Agent", () => {
 			toolCallId: toolCall.id,
 			content: [{ type: "text", text: "transformed" }],
 		});
+	});
+
+	// `onProviderToolUpdate`/`onProviderToolResult` are the generic form of the
+	// Cursor exec sink above: any provider that stamps `kProviderResolved` owns
+	// execution, so the Agent is the only source of live tool events and of the
+	// single paired `toolResult` for those blocks.
+	const providerResolvedToolCall = (id: string) => ({
+		type: "toolCall" as const,
+		id,
+		name: "bash",
+		arguments: { command: "pwd" },
+		[kProviderResolved]: true,
+	});
+
+	/** A local tool with the same name a provider-resolved block carries. */
+	const trackedBashTool = (): { tool: AgentTool<any>; calls: string[] } => {
+		const calls: string[] = [];
+		const tool: AgentTool<any> = {
+			name: "bash",
+			label: "Bash",
+			description: "Run shell commands",
+			parameters: type({ command: "string" }),
+			async execute(_id, params: { command: string }) {
+				calls.push(params.command);
+				return { content: [{ type: "text", text: "local" }], details: {} };
+			},
+		};
+		return { tool, calls };
+	};
+
+	it("emits one update/end pair for a provider-resolved call and persists exactly one result", async () => {
+		const mock = createMockModel({ responses: [] });
+		const { tool, calls } = trackedBashTool();
+		const toolCall = providerResolvedToolCall("provider-tool-1");
+		const started = createAssistantMessage([toolCall]);
+		let streamCalls = 0;
+		const agent = new Agent({
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [tool], messages: [] },
+			streamFn: (_model, _context, options) => {
+				streamCalls += 1;
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(async () => {
+					stream.push({ type: "start", partial: started });
+					// Let the loop turn `start` into `message_start` so the live
+					// assistant message can supply the call's arguments.
+					await Bun.sleep(0);
+					options?.onProviderToolUpdate?.({
+						toolCallId: toolCall.id,
+						toolName: toolCall.name,
+						partialResult: { content: [{ type: "text", text: "/wo" }], details: {} },
+					});
+					options?.onProviderToolUpdate?.({
+						toolCallId: toolCall.id,
+						toolName: toolCall.name,
+						partialResult: { content: [{ type: "text", text: "/workspace" }], details: {} },
+					});
+					options?.onProviderToolResult?.({
+						role: "toolResult",
+						toolCallId: toolCall.id,
+						toolName: toolCall.name,
+						content: [{ type: "text", text: "/workspace" }],
+						isError: false,
+						timestamp: Date.now(),
+					});
+					stream.push({ type: "done", reason: "stop", message: started });
+				});
+				return stream;
+			},
+		});
+		const events: AgentEvent[] = [];
+		const unsubscribe = agent.subscribe(event => events.push(event));
+
+		await agent.prompt("run bash");
+		unsubscribe();
+
+		// The local `bash` tool is never invoked for a provider-resolved block,
+		// and the settled call never reopens the loop for another model turn.
+		expect(calls).toEqual([]);
+		expect(streamCalls).toBe(1);
+
+		// No loop-owned start: the provider already ran the tool.
+		expect(events.filter(e => e.type === "tool_execution_start")).toHaveLength(0);
+		const updates = events.filter(e => e.type === "tool_execution_update");
+		expect(updates).toHaveLength(2);
+		expect(updates.map(e => (e.type === "tool_execution_update" ? e.partialResult.content[0]?.text : null))).toEqual([
+			"/wo",
+			"/workspace",
+		]);
+		// Args come from the streamed assistant block, not the callback.
+		expect(updates.every(e => e.type === "tool_execution_update" && e.args.command === "pwd")).toBe(true);
+
+		const ends = events.filter(e => e.type === "tool_execution_end");
+		expect(ends).toHaveLength(1);
+		expect(ends[0]).toMatchObject({ toolCallId: toolCall.id, toolName: "bash", isError: false });
+
+		const toolResults = agent.state.messages.filter(message => message.role === "toolResult");
+		expect(toolResults).toHaveLength(1);
+		expect(toolResults[0]).toMatchObject({ toolCallId: toolCall.id, isError: false });
+		// Persisted after the assistant message it belongs to.
+		expect(agent.state.messages.map(m => m.role)).toEqual(["user", "assistant", "toolResult"]);
+	});
+
+	it("pairs a provider-resolved completion that arrives before its streamed block", async () => {
+		// The provider can settle a call before the assistant block carrying it
+		// reaches the Agent. The result must still be reserved and persisted (the
+		// renderer holds the early completion until its card exists); only the
+		// update's `args` degrade, because there is no block to read them from.
+		const mock = createMockModel({ responses: [] });
+		const toolCall = providerResolvedToolCall("provider-tool-early");
+		const started = createAssistantMessage([toolCall]);
+		const agent = new Agent({
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (_model, _context, options) => {
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					options?.onProviderToolUpdate?.({
+						toolCallId: toolCall.id,
+						toolName: toolCall.name,
+						partialResult: { content: [], details: {} },
+					});
+					options?.onProviderToolResult?.({
+						role: "toolResult",
+						toolCallId: toolCall.id,
+						toolName: toolCall.name,
+						content: [{ type: "text", text: "/workspace" }],
+						isError: false,
+						timestamp: Date.now(),
+					});
+					stream.push({ type: "start", partial: started });
+					stream.push({ type: "done", reason: "stop", message: started });
+				});
+				return stream;
+			},
+		});
+		const events: AgentEvent[] = [];
+		const unsubscribe = agent.subscribe(event => events.push(event));
+
+		await agent.prompt("run bash");
+		unsubscribe();
+
+		const update = events.find(e => e.type === "tool_execution_update");
+		if (update?.type !== "tool_execution_update") throw new Error("expected tool_execution_update");
+		expect(update.args).toEqual({});
+
+		const toolResults = agent.state.messages.filter(message => message.role === "toolResult");
+		expect(toolResults).toHaveLength(1);
+		expect(toolResults[0]).toMatchObject({ toolCallId: toolCall.id });
+		expect(agent.state.messages.map(m => m.role)).toEqual(["user", "assistant", "toolResult"]);
+	});
+
+	it("persists a provider-resolved failure as one error result", async () => {
+		const mock = createMockModel({ responses: [] });
+		const toolCall = providerResolvedToolCall("provider-tool-fail");
+		const started = createAssistantMessage([toolCall]);
+		const agent = new Agent({
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (_model, _context, options) => {
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					options?.onProviderToolResult?.({
+						role: "toolResult",
+						toolCallId: toolCall.id,
+						toolName: toolCall.name,
+						content: [{ type: "text", text: "permission denied" }],
+						isError: true,
+						timestamp: Date.now(),
+					});
+					stream.push({ type: "start", partial: started });
+					stream.push({ type: "done", reason: "stop", message: started });
+				});
+				return stream;
+			},
+		});
+		const events: AgentEvent[] = [];
+		const unsubscribe = agent.subscribe(event => events.push(event));
+
+		await agent.prompt("run bash");
+		unsubscribe();
+
+		const ends = events.filter(e => e.type === "tool_execution_end");
+		expect(ends).toHaveLength(1);
+		expect(ends[0]).toMatchObject({ toolCallId: toolCall.id, isError: true });
+
+		const toolResults = agent.state.messages.filter(message => message.role === "toolResult");
+		expect(toolResults).toHaveLength(1);
+		expect(toolResults[0]).toMatchObject({ toolCallId: toolCall.id, isError: true });
+	});
+
+	it("pairs a provider-resolved call exactly once on an aborted turn", async () => {
+		// The aborted turn closes through the loop's placeholder path, which skips
+		// provider-resolved blocks — the buffered result is the only pairing.
+		const mock = createMockModel({ responses: [] });
+		const toolCall = providerResolvedToolCall("provider-tool-abort");
+		const aborted = createAssistantMessage([toolCall], "aborted");
+		aborted.errorMessage = "Request was aborted";
+		const agent = new Agent({
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (_model, _context, options) => {
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					options?.onProviderToolResult?.({
+						role: "toolResult",
+						toolCallId: toolCall.id,
+						toolName: toolCall.name,
+						content: [{ type: "text", text: "partial output" }],
+						isError: false,
+						timestamp: Date.now(),
+					});
+					stream.push({ type: "start", partial: aborted });
+					stream.push({ type: "error", reason: "aborted", error: aborted });
+				});
+				return stream;
+			},
+		});
+
+		await agent.prompt("run bash");
+
+		const toolResults = agent.state.messages.filter(message => message.role === "toolResult");
+		expect(toolResults).toHaveLength(1);
+		expect(toolResults[0]).toMatchObject({ toolCallId: toolCall.id, isError: false });
+	});
+
+	it("pairs provider-resolved calls exactly once when the transport dies mid-turn", async () => {
+		// One call settled before the failure, one still open. The settled call
+		// keeps its real result; the open one gets the error path's synthetic
+		// result — one each, never two for the same id.
+		const mock = createMockModel({ responses: [] });
+		const settled = providerResolvedToolCall("provider-tool-settled");
+		const open = { ...providerResolvedToolCall("provider-tool-open"), name: "read" };
+		const started = createAssistantMessage([settled, open]);
+		const agent = new Agent({
+			initialState: { model: mock.model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (_model, _context, options) => {
+				const stream = new AssistantMessageEventStream();
+				queueMicrotask(() => {
+					options?.onProviderToolResult?.({
+						role: "toolResult",
+						toolCallId: settled.id,
+						toolName: settled.name,
+						content: [{ type: "text", text: "/workspace" }],
+						isError: false,
+						timestamp: Date.now(),
+					});
+					stream.push({ type: "start", partial: started });
+					stream.push({ type: "toolcall_end", contentIndex: 1, toolCall: open, partial: started });
+					stream.fail(new Error("acp transport closed"));
+				});
+				return stream;
+			},
+		});
+
+		await agent.prompt("run bash");
+
+		const toolResults = agent.state.messages.filter(
+			(message): message is ToolResultMessage => message.role === "toolResult",
+		);
+		expect(toolResults.map(r => r.toolCallId).sort()).toEqual(["provider-tool-open", "provider-tool-settled"]);
+		expect(toolResults.find(r => r.toolCallId === settled.id)).toMatchObject({ isError: false });
+		expect(toolResults.find(r => r.toolCallId === open.id)).toMatchObject({ isError: true });
 	});
 
 	it("prompt() finalizes an existing assistant stream for Anthropic output-blocked stream errors", async () => {

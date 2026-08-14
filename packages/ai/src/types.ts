@@ -610,6 +610,23 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * A rejecting transformer is swallowed and the reserved payload stands in.
 	 */
 	cursorOnToolResult?: CursorToolResultHandler;
+	/**
+	 * Live progress for a tool call this provider executes itself (an assistant
+	 * `toolCall` block stamped `kProviderResolved`). The host emits the normal
+	 * `tool_execution_update` event, so the existing native card animates.
+	 */
+	onProviderToolUpdate?: ProviderToolResultUpdateHandler;
+	/**
+	 * Completion for a tool call this provider executes itself. The host emits
+	 * `tool_execution_end`, reserves the result synchronously, and persists it
+	 * right after the assistant message closes.
+	 *
+	 * A provider that stamps `kProviderResolved` MUST call this exactly once per
+	 * stamped block: `agent-loop.ts` runs no local tool and generates no
+	 * placeholder for those blocks, so a missing call leaves the call unpaired
+	 * and `buildSessionContext` strips the whole interaction on replay.
+	 */
+	onProviderToolResult?: ProviderToolResultHandler;
 	/** Optional tool choice override for compatible providers */
 	toolChoice?: ToolChoice;
 	/** OpenAI service tier for processing priority/cost control. Ignored by non-OpenAI providers. */
@@ -943,6 +960,36 @@ export type CursorExecHandlerResult<T> = { result: T; toolResult?: ToolResultMes
 export type CursorToolResultHandler = (
 	result: ToolResultMessage,
 ) => ToolResultMessage | undefined | Promise<ToolResultMessage | undefined>;
+
+/**
+ * In-flight snapshot of a tool call the provider executes itself. Structurally
+ * the agent-side `AgentToolResult`; declared here because pi-ai cannot depend
+ * on pi-agent-core.
+ */
+export interface ProviderToolPartialResult<TDetails = unknown> {
+	content: (TextContent | ImageContent)[];
+	details?: TDetails;
+	isError?: boolean;
+	providerMetadata?: ToolResultProviderMetadata;
+	useless?: boolean;
+}
+
+/**
+ * Progress sink for a tool call the provider executes itself. Called any number
+ * of times before the matching {@link ProviderToolResultHandler} call, once per
+ * partial result the provider observes.
+ */
+export type ProviderToolResultUpdateHandler = (update: {
+	toolCallId: string;
+	toolName: string;
+	partialResult: ProviderToolPartialResult;
+}) => void;
+
+/**
+ * Completion sink for a tool call the provider executes itself: exactly one
+ * call per provider-resolved assistant block, carrying its final paired result.
+ */
+export type ProviderToolResultHandler = (result: ToolResultMessage) => void;
 
 /**
  * Identifies the synthesized assistant block a Cursor exec call was filed
