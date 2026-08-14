@@ -409,8 +409,14 @@ function evaluateHash(hash: Record<string, Expression>, frame: Frame, evaluation
 	for (const key in hash) result[key] = evaluateExpression(hash[key], frame, evaluation);
 	return result;
 }
+
+/** Handlebars builtins available to every template; an explicit registration of the same name wins. */
+const builtinHelpers = new Map<string, HelperDelegate>([
+	["lookup", (parent: unknown, key: unknown) => (parent ? property(parent, String(key)) : parent)],
+]);
+
 function findHelper(name: string, evaluation: Evaluation): HelperDelegate | undefined {
-	return evaluation.runtime.helpers?.[name] ?? evaluation.helpers.get(name);
+	return evaluation.runtime.helpers?.[name] ?? evaluation.helpers.get(name) ?? builtinHelpers.get(name);
 }
 
 function evaluateCall(
