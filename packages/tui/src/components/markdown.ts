@@ -888,44 +888,59 @@ function renderCacheEntrySize(entry: RenderCacheEntry): number {
 // over-matching is safe (it only costs the fast path), under-matching is not.
 const HAS_REF_DEF = /^ {0,3}\[(?:\\.|[^\]\\])+\]:/m;
 
-// marked's list tokenizer (Tokenizer.list, marked v18) continues a list across
-// blank lines only when the remaining source matches
-// `listItemRegex(marker)` = `^( {0,3}${marker})((?:[\t ][^\n]*)?(?:\n|$))`,
-// where `marker` is the exact bullet char for unordered lists (`\${char}`) or
-// 1-9 digits plus the exact delimiter for ordered lists (`\d{1,9}\${delim}`).
-// The marker is derived from the list's FIRST item (`n = t[1].trim()`), which
-// sits at the start of a top-level list token's raw:
+// The lexer derives a list's marker from its FIRST item line (`isList` group 2)
+// and continues the list only while later item lines carry a compatible marker:
+// the exact bullet char, or 1-9 digits plus the exact `.`/`)` delimiter. That
+// marker sits at the start of a top-level list token's raw:
 const LIST_MARKER_RE = /^ {0,3}(?:([*+-])|\d{1,9}([.)]))/;
+
+// Characters that start a line whose block classification is not settled while
+// the line is still being typed: `` ` ``/`~` can still become a fence, digits an
+// item, `_` an hr, `<` an HTML block — and `*`/`+`/`-`/`#`/digits can stop being
+// one (`1.` → `1.x`, `#` → `#x`). Sticky so it can be matched at an index
+// without slicing.
+const UNSETTLED_BLOCK_LINE_HEAD = /[`~_<*+\-#\d]/y;
 
 // Streaming-freeze equivalence invariant: lex(prefix) ++ lex(tail) must equal
 // lex(full text) — for the CURRENT text and for every append-only extension of
 // it, because a frozen prefix is sticky (it keeps being reused while the text
-// grows). At a blank-line (`\n\n`) cut directly after a top-level `list`
-// token, the only construct that can straddle the cut is a continuation item
-// of that list: marked consumed the blank line into the last item's raw and
-// re-ran `listItemRegex` at exactly `tailStart`, merging a same-marker item
-// into one renumbered loose list. The cut is safe only when that regex can
-// NEVER match at `tailStart`, no matter what is appended later.
+// grows). At a blank-line (`\n\n`) cut directly after a top-level `list` token,
+// that list is the only token whose bytes depend on text past the cut: the
+// lexer's item loop looks ahead across the blank line, and for the line
+// following it
+//  - not a block start: the blank line is consumed into the last item, so it
+//    lands inside the list's own raw and turns the list LOOSE;
+//  - a block start with a compatible marker: the list continues, merging both
+//    into one renumbered loose list;
+//  - a block start with any other shape: the list ends tight and the blank line
+//    becomes a separate `space` token.
+// The cut is safe only when no append can move the following line between those
+// three buckets.
 //
-// Append-only growth means existing characters are immutable while new ones
-// may appear after them, so "closed" may only be concluded from a present
-// character that contradicts every possible continuation (e.g. tail "1x" can
-// never grow into an ordered item, but tail "1" can become "1. c"). Running
-// out of text mid-marker therefore answers "may continue".
+// Append-only growth means existing characters are immutable while new ones may
+// appear after them, so a verdict may only be drawn from a line that can no
+// longer change shape: one whose `\n` has already arrived and whose marker
+// contradicts every continuation. A still-growing final line, or one whose
+// marker may still complete, answers "may change".
 //
-// Returns true when the tail could still continue the list (or the list's
-// marker is unrecognizable) — the conservative "don't freeze" answer. marked
-// may break the list anyway when the matching line is also an hr (`- - -`);
-// treating that as "may continue" merely skips a freeze, never corrupts one.
-function listMayContinueAt(text: string, tailStart: number, listRaw: string): boolean {
+// Returns true when the cut may still be rewritten (or the list's marker is
+// unrecognizable) — the conservative "don't freeze" answer. The one residual
+// dependency is the setext/table lookahead, which keys on the line AFTER the
+// following one, so a terminated paragraph line can still turn into a heading or
+// a table header once its successor arrives; refusing that cut as well would
+// forbid freezing any list closed by a paragraph, the streaming path's main win.
+function listMayChangeAt(text: string, tailStart: number, listRaw: string): boolean {
 	const marker = LIST_MARKER_RE.exec(listRaw);
 	if (marker === null) return true; // unrecognized list shape — stay conservative
 	const n = text.length;
 	let i = tailStart;
-	// `listItemRegex` allows up to 3 leading spaces (the caller's next-char
-	// guard rejects whitespace at the final cut, but mirror the rule exactly).
+	// The block rules allow up to 3 leading spaces (the caller's next-char guard
+	// rejects whitespace at the final cut, but mirror the rule exactly).
 	while (i < n && i - tailStart < 3 && text.charCodeAt(i) === 0x20 /* space */) i++;
 	if (i >= n) return true;
+	// Unterminated final line that could still gain or lose block-start shape.
+	UNSETTLED_BLOCK_LINE_HEAD.lastIndex = i;
+	if (UNSETTLED_BLOCK_LINE_HEAD.test(text) && text.indexOf("\n", i) === -1) return true;
 	const bullet = marker[1];
 	if (bullet !== undefined) {
 		if (text[i] !== bullet) return false; // wrong marker char — closed forever
@@ -966,9 +981,11 @@ const NO_BLOCK_BOUNDARY = { end: 0, count: 0 } as const;
  *  - The next character must start real block content. Whitespace means the
  *    block separator straddles the cut — e.g. a fence followed by
  *    `"\n\n\n- list"` — and the two lexes desync.
- *  - A preceding `list` must be provably closed: CommonMark lets a same-marker
- *    item continue the list across the blank line, and marked merges both into
- *    one renumbered loose list (`listMayContinueAt`).
+ *  - A `list` at the cut must be provably settled: the line after the blank can
+ *    still renumber the list into one loose list, or move the blank line into or
+ *    out of the list's own raw (`listMayChangeAt`). That list is the boundary
+ *    token itself when it absorbed the blank line, and the token before it when
+ *    the blank line became a `space`.
  */
 function stableBlockBoundary(text: string, base: number, tokens: Token[]): { end: number; count: number } {
 	let pos = base;
@@ -978,8 +995,12 @@ function stableBlockBoundary(text: string, base: number, tokens: Token[]): { end
 		const raw = tokens[i].raw;
 		const tokenEnd = pos + raw.length;
 		if (raw.endsWith("\n\n")) {
-			const prev = i > 0 ? tokens[i - 1] : undefined;
-			if (prev === undefined || prev.type !== "list" || !listMayContinueAt(text, tokenEnd, prev.raw)) {
+			// The blank line lands inside the list's raw when the line after it is
+			// not a block start, and in its own `space` token when it is.
+			const token = tokens[i];
+			const list =
+				token.type === "list" ? token : i > 0 && tokens[i - 1].type === "list" ? tokens[i - 1] : undefined;
+			if (list === undefined || !listMayChangeAt(text, tokenEnd, list.raw)) {
 				end = tokenEnd;
 				count = i + 1;
 			}
