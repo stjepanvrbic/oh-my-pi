@@ -11,7 +11,7 @@
  *
  * Activated when a {@link Model} has `transport: "pi-native"` set; the
  * dispatch hook lives in `streamSimple()` (see `../stream.ts`). Used by
- * containerized omp deployments (robomp slots, the swarm extension) that
+ * containerized omp deployments (such as robomp slots) that
  * route every LLM call through a credential-holding sidecar so the slot
  * itself stays credential-free.
  */
@@ -48,6 +48,8 @@ const NON_WIRE_KEYS = new Set<keyof SimpleStreamOptions>([
 	"execHandlers",
 	"cursorExecHandlers",
 	"cursorOnToolResult",
+	"onProviderToolUpdate",
+	"onProviderToolResult",
 	"providerSessionState",
 ]);
 const PI_NATIVE_STREAM_IDLE_TIMEOUT_ERROR = "pi-native stream stalled while waiting for the next event";

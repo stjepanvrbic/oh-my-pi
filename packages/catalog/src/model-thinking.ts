@@ -24,6 +24,7 @@ import {
 import {
 	findThinkingVariantToken,
 	isDeepseekModelIdOrName,
+	isDeepseekV4FlashModelId,
 	isGlm52ReasoningEffortModelId,
 	isKimiK3ModelId,
 	isMimoModelIdOrName,
@@ -62,11 +63,11 @@ const GEMINI_3_FLASH_EFFORTS: readonly Effort[] = [Effort.Minimal, Effort.Low, E
 const GPT_5_2_PLUS_EFFORTS: readonly Effort[] = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh];
 const GPT_5_1_CODEX_MINI_EFFORTS: readonly Effort[] = [Effort.Medium, Effort.High];
 const LOW_MEDIUM_HIGH_REASONING_EFFORTS: readonly Effort[] = [Effort.Low, Effort.Medium, Effort.High];
-/** Kimi K3's wire-exact mandatory reasoning scale. */
-const KIMI_K3_REASONING_EFFORTS: readonly Effort[] = [Effort.Low, Effort.High, Effort.Max];
-/** Wire-exact two-tier scale (`high`/`max`): GLM-5.2 on Z.ai/Umans/Ollama Cloud/Baseten, Sakana Fugu, DeepSeek. */
+/** Wire-exact `low`/`high`/`max` scale used by Kimi K3 and OpenRouter's DeepSeek V4 Flash routes. */
+const LOW_HIGH_MAX_REASONING_EFFORTS: readonly Effort[] = [Effort.Low, Effort.High, Effort.Max];
+/** Wire-exact two-tier scale (`high`/`max`): GLM-5.2 on Z.ai/Umans/Ollama Cloud/Baseten, Sakana Fugu, DeepSeek V4. */
 const HIGH_MAX_REASONING_EFFORTS: readonly Effort[] = [Effort.High, Effort.Max];
-/** OpenRouter's DeepSeek route accepts only `high`. */
+/** OpenRouter's non-Flash DeepSeek routes accept only `high`. */
 const HIGH_ONLY_REASONING_EFFORTS: readonly Effort[] = [Effort.High];
 /**
  * Five wire tiers with a `low` floor: GPT-5.6+, Anthropic adaptive models
@@ -339,7 +340,7 @@ function getModelDefinedEfforts<TApi extends Api>(
 		}
 	}
 	if (isKimiK3ModelId(spec.id)) {
-		return KIMI_K3_REASONING_EFFORTS;
+		return LOW_HIGH_MAX_REASONING_EFFORTS;
 	}
 	if (isSakanaFuguReasoningModel(spec)) {
 		return HIGH_MAX_REASONING_EFFORTS;
@@ -366,9 +367,16 @@ function getModelDefinedEfforts<TApi extends Api>(
 		return OLLAMA_REASONING_EFFORTS;
 	}
 	if (isOpenAICompatReasoningApi(spec.api) && isDeepseekReasoningModel(spec)) {
-		// DeepSeek's reasoning_effort accepts only high/max; OpenRouter's
-		// DeepSeek route tops out at high.
-		return isOpenRouterThinkingFormat(compat) ? HIGH_ONLY_REASONING_EFFORTS : HIGH_MAX_REASONING_EFFORTS;
+		// DeepSeek's documented `reasoning_effort` vocabulary is the wire-exact
+		// high/max pair — V4 Flash included — on its own API and on every
+		// aggregator that forwards the field verbatim
+		// (https://api-docs.deepseek.com/api/create-chat-completion). OpenRouter
+		// normalizes effort itself and advertises its own per-route ladder:
+		// low/high/max on the V4 Flash routes, high alone on the rest.
+		if (isOpenRouterThinkingFormat(compat)) {
+			return isDeepseekV4FlashModelId(spec.id) ? LOW_HIGH_MAX_REASONING_EFFORTS : HIGH_ONLY_REASONING_EFFORTS;
+		}
+		return HIGH_MAX_REASONING_EFFORTS;
 	}
 	if (spec.provider === "baseten" && isOpenAIGptOssModelId(spec.id)) {
 		// Baseten's gpt-oss router mirrors its GLM route: high/max only.

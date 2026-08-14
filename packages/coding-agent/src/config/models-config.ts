@@ -14,7 +14,7 @@ export interface ProviderValidationModel {
 	api?: Api;
 	contextWindow?: number;
 	supportsTools?: boolean;
-	maxTokens?: number;
+	maxTokens?: number | null;
 }
 
 export interface ProviderValidationConfig {
@@ -95,7 +95,9 @@ export function validateProviderConfiguration(
 			if (modelDef.contextWindow !== undefined && modelDef.contextWindow <= 0) {
 				throw new Error(`Provider ${providerName}, model ${modelDef.id}: invalid contextWindow`);
 			}
-			if (modelDef.maxTokens !== undefined && modelDef.maxTokens <= 0) {
+			// `null` is a deliberate "provider owns its output cap" marker from
+			// runtime registration; only a real number can be out of range.
+			if (typeof modelDef.maxTokens === "number" && modelDef.maxTokens <= 0) {
 				throw new Error(`Provider ${providerName}, model ${modelDef.id}: invalid maxTokens`);
 			}
 		}
