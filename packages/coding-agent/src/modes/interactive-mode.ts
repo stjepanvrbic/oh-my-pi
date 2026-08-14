@@ -432,6 +432,9 @@ export function renderSubagentHudLines(sessions: ObservableSession[], columns: n
 
 const CTRL_L_APPEARANCE_RESPONSE_DEADLINE_MS = 2000;
 
+/** Status-line slot for the "panel deferred until the turn settles" notice. */
+const PENDING_COMMAND_OUTPUT_STATUS_KEY = "pi.commandOutputQueued";
+
 export class InteractiveMode implements InteractiveModeContext {
 	session: AgentSession;
 	sessionManager: SessionManager;
@@ -4164,13 +4167,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Deferring silently reads as a dead command: the panel can be minutes
 		// away on a long turn, so say where it went. "Pauses" rather than
 		// "finishes" because an async fan-out settles without ending the run,
-		// and the queue flushes at that settle too.
-		this.showStatus("Command output queued until the agent pauses.");
+		// and the queue flushes at that settle too. The notice goes to the
+		// status line, never the transcript: mounting it here would commit a
+		// spacer + text above the still-growing live block, which is the
+		// duplicate-in-scrollback defect deferral exists to avoid.
+		this.setHookStatus(PENDING_COMMAND_OUTPUT_STATUS_KEY, "Command output queued until the agent pauses.");
 	}
 
 	/** Mount every command panel queued for the current session while the agent was streaming. */
 	flushPendingCommandOutput(): void {
 		if (this.#pendingCommandOutput.length === 0) return;
+		this.setHookStatus(PENDING_COMMAND_OUTPUT_STATUS_KEY, undefined);
 		const pending = this.#pendingCommandOutput;
 		const pendingSessionId = this.#pendingCommandOutputSessionId;
 		this.#pendingCommandOutput = [];
