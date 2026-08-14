@@ -85,9 +85,11 @@ export const isDeepseekModelIdOrName = memo((value: string): boolean => {
 
 /**
  * DeepSeek V4 Flash SKU in any host/namespace form (`deepseek-v4-flash`, dated
- * `deepseek-v4-flash-0731`, `deepseek-ai/DeepSeek-V4-Flash`). Flash is the only
- * V4 model whose `reasoning_effort` accepts the `low` tier; V4 Pro tops out at
- * `high`/`max`. See https://api-docs.deepseek.com/api/create-chat-completion.
+ * `deepseek-v4-flash-0731`, `deepseek-ai/DeepSeek-V4-Flash`). DeepSeek's own
+ * `reasoning_effort` ladder is `high`/`max` for every V4 SKU
+ * (https://api-docs.deepseek.com/api/create-chat-completion); the Flash
+ * distinction only matters on OpenRouter, which advertises a `low` tier on its
+ * Flash routes.
  */
 export const isDeepseekV4FlashModelId = memo((modelId: string): boolean => {
 	return bareModelId(modelId).toLowerCase().includes("deepseek-v4-flash");
