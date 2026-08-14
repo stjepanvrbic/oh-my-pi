@@ -13,7 +13,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/cursor";
 import { streamCursor as lazyStreamCursor, setCursorProviderModule } from "@oh-my-pi/pi-ai/providers/register-builtins";
 import type { AssistantMessage, Context, CursorExecHandlers, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
-import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { kProviderResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { McpResult, ReadResult } from "@oh-my-pi/pi-catalog/discovery/cursor-gen/agent_pb";
@@ -200,7 +200,7 @@ describe("Cursor resolveExecHandler execHandlers binding", () => {
 		expect(execResult).toEqual({ tag: "error", message: expect.any(String) });
 	});
 
-	// `synthesizeCursorExecToolCall` marks every exec block `kCursorExecResolved`
+	// `synthesizeCursorExecToolCall` marks every exec block `kProviderResolved`
 	// BEFORE the handler runs, so `agent-loop.ts` emits no placeholder result for
 	// it. Any exit that returns no `toolResult` therefore leaves the call
 	// unpaired and `buildSessionContext` strips the whole interaction on replay.
@@ -1376,14 +1376,14 @@ describe("Cursor exec local-work tracking (issue #4593)", () => {
 			(block): block is ToolCallState => block.type === "toolCall" && block.id === "call-mcp-unhandled",
 		);
 		expect(mcpBlock).toBeDefined();
-		expect(mcpBlock?.[kCursorExecResolved]).toBeUndefined();
+		expect(mcpBlock?.[kProviderResolved]).toBeUndefined();
 	});
 
 	it("pairs a result for a synthesized exec block when no handler is installed", async () => {
 		// End-to-end over the real dispatch: synthesis, resolved marking and
 		// pairing must line up. `cursorExecHandlers` is optional (a bare SDK host
 		// passes none), but the block is synthesized and marked
-		// `kCursorExecResolved` regardless, so `agent-loop.ts` emits no
+		// `kProviderResolved` regardless, so `agent-loop.ts` emits no
 		// placeholder for it. Production callsites discard the returned
 		// `toolResult` — the sink is the only path that reaches the transcript,
 		// so an unpaired call here is stripped from every rebuild.
@@ -1426,7 +1426,7 @@ describe("Cursor exec local-work tracking (issue #4593)", () => {
 		expect(blocks).toHaveLength(1);
 		expect(blocks[0]).toMatchObject({ id: "call-read-orphan", name: "read" });
 		// Resolved => no placeholder from agent-loop, so the sink must have fired.
-		expect(blocks[0][kCursorExecResolved]).toBe(true);
+		expect(blocks[0][kProviderResolved]).toBe(true);
 		expect(collected.map(result => result.toolCallId)).toEqual(["call-read-orphan"]);
 		expect(collected[0]).toMatchObject({ toolName: "read", isError: true });
 	});

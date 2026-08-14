@@ -8,7 +8,7 @@ import {
 	type UsageState,
 } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { AssistantMessage, AssistantMessageEvent } from "@oh-my-pi/pi-ai/types";
-import { getStreamingPartialJson, kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { getStreamingPartialJson, kProviderResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 
 interface Harness {
@@ -182,7 +182,7 @@ describe("Cursor MCP exec resolution", () => {
 		startMcpToolCall(h, "mcp__fixture_report", "call-resolved");
 
 		const block = h.output.content[0] as ToolCallState;
-		expect(block[kCursorExecResolved]).toBe(true);
+		expect(block[kProviderResolved]).toBe(true);
 		expect(h.state.resolvedMcpToolCallIds.size).toBe(0);
 	});
 

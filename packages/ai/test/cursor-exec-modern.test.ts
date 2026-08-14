@@ -9,7 +9,7 @@ import {
 	type ToolCallState,
 } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { AssistantMessage, CursorExecHandlers, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
-import { kCursorExecResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { kProviderResolved, setStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
 	type AgentClientMessage,
@@ -318,7 +318,7 @@ describe("Cursor stream teardown", () => {
 	});
 
 	it("pairs a server-owned call the transport cut short", async () => {
-		// `connect_scm` and native todo blocks are stamped `kCursorExecResolved`
+		// `connect_scm` and native todo blocks are stamped `kProviderResolved`
 		// at start, so `agent-loop.ts` synthesizes no placeholder for them and
 		// only their completion frame pairs a result. A transport that dies
 		// first left the call unpaired, and `buildSessionContext` strips a
@@ -1354,7 +1354,7 @@ describe("Cursor modern exec frames: server-resolved tool calls leave a paired b
 		expect(blocks).toHaveLength(1);
 		expect(blocks[0]).toMatchObject({ id: "call-search-1", name: "search_conversations" });
 		// Resolved => agent-loop emits no placeholder, so the pair must come from here.
-		expect(blocks[0][kCursorExecResolved]).toBe(true);
+		expect(blocks[0][kProviderResolved]).toBe(true);
 		expect(results.map(result => result.toolCallId)).toEqual(["call-search-1"]);
 		expect(results[0].isError).toBe(true);
 	});
@@ -1454,7 +1454,7 @@ describe("Cursor modern exec frames: server-resolved tool calls leave a paired b
 			arguments: { owner: "can1357", repo: "oh-my-pi" },
 		});
 		// Resolved => agent-loop runs no local tool, so the decoder owes the pair.
-		expect(block[kCursorExecResolved]).toBe(true);
+		expect(block[kProviderResolved]).toBe(true);
 		expect(results.map(result => result.toolCallId)).toEqual(["call-scm-1"]);
 	});
 

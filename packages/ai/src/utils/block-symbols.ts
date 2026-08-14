@@ -40,24 +40,36 @@ export const kStreamingEnvelopeId = Symbol("provider.block.envelopeId");
 /** Marks streamed tool-call arguments that already received an authoritative done payload. */
 export const kStreamingArgumentsDone = Symbol("provider.block.argumentsDone");
 
-/** Classifies Cursor's in-flight tool-call kind without leaking provider-private state. */
+/** Classifies a provider's in-flight tool-call kind without leaking provider-private state. */
 export const kStreamingBlockKind = Symbol("provider.block.kind");
 
 /**
- * Marks a `toolCall` content block that Cursor's exec channel already
- * executed server-side (via the coding-agent bridge) and whose result is
- * buffered separately for emission via the assistant-loop stream.
+ * Marks a `toolCall` content block the provider already executed itself and
+ * whose result it delivers out-of-band (`SimpleStreamOptions.onProviderToolResult`)
+ * instead of through the local tool loop.
  *
- * `agent-loop.ts` MUST skip execution of blocks carrying this marker —
- * treating them as a fresh runnable tool call would run the same
- * side-effecting tool (bash, write, delete, …) a second time. Symbol-keyed
- * so it never persists across the JSONL round-trip, where rebuild instead
- * pairs the block with its already-persisted `toolResult` message by id.
+ * `agent-loop.ts` MUST skip argument preparation, execution, continuation, and
+ * aborted-placeholder generation for blocks carrying this marker — treating one
+ * as a fresh runnable call would run the same side-effecting tool (bash, write,
+ * delete, …) a second time, and a placeholder would pair a duplicate result to
+ * the same `toolCallId`. Symbol-keyed so it never persists across the JSONL
+ * round-trip, where rebuild instead pairs the block with its already-persisted
+ * `toolResult` message by id.
  */
-export const kCursorExecResolved = Symbol("provider.block.cursorExecResolved");
+export const kProviderResolved = Symbol("provider.block.resolved");
 
-/** Carries the resolved marker without exposing a string-keyed property. */
-export type CursorExecResolvedCarrier = object & { [kCursorExecResolved]?: true };
+/** Carries the provider-resolved marker without exposing a string-keyed property. */
+export type ProviderResolvedCarrier = object & { [kProviderResolved]?: true };
+
+/** True for `toolCall` blocks the provider executed itself. */
+export function isProviderResolved(block: ProviderResolvedCarrier | null | undefined): boolean {
+	return block?.[kProviderResolved] === true;
+}
+
+/** Marks a `toolCall` block as already executed by the provider. */
+export function markProviderResolved(block: ProviderResolvedCarrier): void {
+	block[kProviderResolved] = true;
+}
 
 /**
  * Marks a text block synthesized by cross-model thinking demotion in

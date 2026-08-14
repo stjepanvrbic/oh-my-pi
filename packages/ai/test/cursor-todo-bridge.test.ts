@@ -7,7 +7,7 @@ import {
 	type UsageState,
 } from "@oh-my-pi/pi-ai/providers/cursor";
 import type { AssistantMessage, CursorTodoSnapshot, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
-import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { kProviderResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import {
 	AgentServerMessageSchema,
@@ -170,7 +170,7 @@ describe("cursor native todo bridge", () => {
 		const blocks = todoBlocks(h);
 		expect(blocks).toHaveLength(2);
 		for (const block of blocks) {
-			expect(block[kCursorExecResolved]).toBe(true);
+			expect(block[kProviderResolved]).toBe(true);
 		}
 	});
 
@@ -497,7 +497,7 @@ describe("cursor native todo bridge (wire-encoded protobuf)", () => {
 		const h = drive(updateCall(items([["1", "done task", 3]]), 1));
 
 		expect(todoBlocks(h)).toHaveLength(1);
-		expect(todoBlocks(h)[0][kCursorExecResolved]).toBe(true);
+		expect(todoBlocks(h)[0][kProviderResolved]).toBe(true);
 	});
 
 	it("mirrors the server snapshot from a wire-decoded update_todos oneof", () => {
@@ -572,7 +572,7 @@ describe("cursor native todo bridge (wire-encoded protobuf)", () => {
 
 	it("settles a completion frame that carries no toolCall at all", () => {
 		// `ToolCallCompletedUpdate.tool_call` is optional. The started frame has
-		// already marked the block `kCursorExecResolved`, so `agent-loop.ts` emits
+		// already marked the block `kProviderResolved`, so `agent-loop.ts` emits
 		// no placeholder result for it — staying silent here would leave the call
 		// unpaired and `buildSessionContext` would strip the whole interaction
 		// from every rebuilt transcript.

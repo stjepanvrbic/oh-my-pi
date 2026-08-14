@@ -4925,9 +4925,9 @@ describe("agentLoop streaming snapshots", () => {
 	});
 });
 
-describe("agentLoop kCursorExecResolved (issue #4348)", () => {
-	it("skips execute for a toolCall block marked as already run by Cursor's exec channel", async () => {
-		const { kCursorExecResolved } = await import("@oh-my-pi/pi-ai/utils/block-symbols");
+describe("agentLoop kProviderResolved", () => {
+	it("skips execute for a toolCall block the provider already ran", async () => {
+		const { kProviderResolved } = await import("@oh-my-pi/pi-ai/utils/block-symbols");
 
 		const toolSchema = type({ command: "string" });
 		let executeCalls = 0;
@@ -4951,9 +4951,8 @@ describe("agentLoop kCursorExecResolved (issue #4348)", () => {
 			convertToLlm: identityConverter,
 		};
 
-		// Simulate the shape the Cursor provider now emits after
-		// `synthesizeCursorExecToolCall`: a `toolCall` content block stamped
-		// with `kCursorExecResolved` because the server-driven exec channel
+		// Simulate the shape a provider that owns execution emits: a `toolCall`
+		// content block stamped with `kProviderResolved` because the provider
 		// already ran the tool. `agent-loop.ts` MUST NOT invoke `tool.execute`
 		// again — that would double-execute bash/write/delete/etc. and append a
 		// second `toolResult` with the same `toolCallId`.
@@ -4965,7 +4964,7 @@ describe("agentLoop kCursorExecResolved (issue #4348)", () => {
 					id: "cursor-exec-tc-1",
 					name: "bash",
 					arguments: { command: "rm -rf /tmp/cursor-once" },
-					[kCursorExecResolved]: true as const,
+					[kProviderResolved]: true as const,
 				};
 				const finalMessage: AssistantMessage = {
 					role: "assistant",
@@ -5017,8 +5016,8 @@ describe("agentLoop kCursorExecResolved (issue #4348)", () => {
 
 	it("still runs a normal, unmarked toolCall block in the same turn", async () => {
 		// Guards against the filter over-matching: a mixed turn where only
-		// SOME blocks are Cursor-resolved must still execute the unmarked one.
-		const { kCursorExecResolved } = await import("@oh-my-pi/pi-ai/utils/block-symbols");
+		// SOME blocks are provider-resolved must still execute the unmarked one.
+		const { kProviderResolved } = await import("@oh-my-pi/pi-ai/utils/block-symbols");
 
 		const toolSchema = type({ value: "string" });
 		const executed: string[] = [];
@@ -5052,7 +5051,7 @@ describe("agentLoop kCursorExecResolved (issue #4348)", () => {
 						id: "resolved-1",
 						name: "bash",
 						arguments: { command: "true" },
-						[kCursorExecResolved]: true as const,
+						[kProviderResolved]: true as const,
 					};
 					const runnableBlock = {
 						type: "toolCall" as const,
@@ -5120,5 +5119,75 @@ describe("agentLoop kCursorExecResolved (issue #4348)", () => {
 		if (executionStarts[0]?.type !== "tool_execution_start") throw new Error("expected tool_execution_start");
 		expect(executionStarts[0].toolCallId).toBe("runnable-1");
 		expect(executionStarts[0].toolName).toBe("echo");
+	});
+
+	it("emits no aborted placeholder result for a provider-resolved block", async () => {
+		// The provider owns the paired result and delivers it out-of-band, so an
+		// aborted/error placeholder here would pair a second result to the same
+		// toolCallId. An unmarked sibling in the same message still gets one.
+		const { kProviderResolved } = await import("@oh-my-pi/pi-ai/utils/block-symbols");
+
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+		const config: AgentLoopConfig = {
+			model: createMockModel().model,
+			convertToLlm: identityConverter,
+		};
+
+		let calls = 0;
+		const streamFn = () => {
+			calls += 1;
+			const stream = new AssistantMessageEventStream();
+			queueMicrotask(() => {
+				const resolvedCall = {
+					type: "toolCall" as const,
+					id: "resolved-abort",
+					name: "bash",
+					arguments: { command: "sleep 1" },
+					[kProviderResolved]: true as const,
+				};
+				const unresolvedCall = {
+					type: "toolCall" as const,
+					id: "unresolved-abort",
+					name: "echo",
+					arguments: { value: "x" },
+				};
+				const message: AssistantMessage = {
+					role: "assistant",
+					content: [resolvedCall, unresolvedCall],
+					api: "cursor-agent",
+					provider: "cursor",
+					model: "cursor-composer-2.5",
+					usage: {
+						input: 0,
+						output: 0,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 0,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "aborted",
+					errorMessage: "Request was aborted",
+					timestamp: Date.now(),
+				};
+				stream.push({ type: "start", partial: message });
+				stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: resolvedCall, partial: message });
+				stream.push({ type: "toolcall_end", contentIndex: 1, toolCall: unresolvedCall, partial: message });
+				stream.push({ type: "error", reason: "aborted", error: message });
+			});
+			return stream;
+		};
+
+		const events: AgentEvent[] = [];
+		for await (const event of agentLoop([createUserMessage("abort")], context, config, undefined, streamFn)) {
+			events.push(event);
+		}
+
+		// One model call: an aborted turn never continues, and the resolved block
+		// is not a runnable call that could reopen the loop.
+		expect(calls).toBe(1);
+
+		const turnEnd = events.find(e => e.type === "turn_end");
+		if (turnEnd?.type !== "turn_end") throw new Error("expected turn_end");
+		expect(turnEnd.toolResults.map(r => r.toolCallId)).toEqual(["unresolved-abort"]);
 	});
 });

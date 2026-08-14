@@ -177,14 +177,14 @@ import type {
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
 import {
-	type CursorExecResolvedCarrier,
 	clearStreamingPartialJson,
-	kCursorExecResolved,
+	kProviderResolved,
 	kStreamingBlockIndex,
 	kStreamingBlockKind,
 	kStreamingEnvelopeId,
 	kStreamingLastParseLen,
 	kStreamingPartialJson,
+	markProviderResolved,
 } from "../utils/block-symbols";
 import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -825,7 +825,7 @@ export type ToolCallState = ToolCall & {
 	[kStreamingLastParseLen]?: number;
 	[kStreamingBlockKind]: "mcp" | "todo" | "cursor-exec" | "connect-scm";
 	[kStreamingEnvelopeId]?: string;
-	[kCursorExecResolved]?: true;
+	[kProviderResolved]?: true;
 };
 
 export interface BlockState {
@@ -858,10 +858,6 @@ export interface BlockState {
 	 * matching result and every transcript rebuild strips it as dangling.
 	 */
 	onToolResult?: CursorToolResultHandler;
-}
-
-function markCursorExecResolved(block: CursorExecResolvedCarrier): void {
-	block[kCursorExecResolved] = true;
 }
 
 export interface UsageState {
@@ -1571,7 +1567,7 @@ async function handleExecServerMessage(
 					block => block.type === "toolCall" && block.id === mcpCall.toolCallId,
 				);
 				if (existingBlock) {
-					markCursorExecResolved(existingBlock);
+					markProviderResolved(existingBlock);
 				} else {
 					synthesizeCursorExecToolCall(
 						output,
@@ -2234,7 +2230,7 @@ function sendExecClientStreamClose(h2Request: http2.ClientHttp2Stream, execMsg: 
  * Exported for tests: verifies handler is invoked with correct `this` when passed as bound.
  *
  * Every exit pairs a `toolResult`. The synthesized block was already marked
- * `kCursorExecResolved` before this runs (`synthesizeCursorExecToolCall`), so
+ * `kProviderResolved` before this runs (`synthesizeCursorExecToolCall`), so
  * `agent-loop.ts` emits no placeholder for it: a path that returns without a
  * result leaves the call unpaired and `buildSessionContext` strips the whole
  * interaction on replay. The three result-less paths — no handler installed, a
@@ -3133,7 +3129,7 @@ function isExecOwnedToolCall(toolCall: { tool?: { case?: string } } | undefined)
  * caught open by a truncated stream.
  *
  * Server-owned blocks are also paired here. `connect-scm` and `todo` are
- * stamped {@link kCursorExecResolved} the moment they open, so `agent-loop.ts`
+ * stamped {@link kProviderResolved} the moment they open, so `agent-loop.ts`
  * synthesizes no placeholder for them and only their `toolCallCompleted` frame
  * pairs a result. A transport that closes before that frame would leave the
  * call unpaired, and `buildSessionContext` strips a dangling call from every
@@ -3190,7 +3186,7 @@ function retainStreamedCall(state: BlockState, block: ToolCallState, envelopeId:
  *
  * A missing id falls back to the current block: the correlation key is
  * optional, and dropping those updates would strand a block stamped
- * {@link kCursorExecResolved}, which nothing else settles and whose whole
+ * {@link kProviderResolved}, which nothing else settles and whose whole
  * interaction is then stripped from every rebuilt transcript.
  */
 function resolveStreamedCall(state: BlockState, envelopeId: string | undefined): ToolCallState | null {
@@ -3574,7 +3570,7 @@ function endCurrentThinkingBlock(
  * following `toolResult` messages have no matching `toolCall.id` in
  * `renderSessionContext`, so they render beneath the final answer or disappear.
  *
- * The block is stamped with {@link kCursorExecResolved} so the shared
+ * The block is stamped with {@link kProviderResolved} so the shared
  * `agent-loop.ts` execution pass skips it — Cursor's server-driven exec
  * channel already ran the tool via the bridge and buffered the result, so
  * treating this block as runnable would re-execute the same side-effecting
@@ -3599,7 +3595,7 @@ export function synthesizeCursorExecToolCall(
 		arguments: args,
 		[kStreamingBlockIndex]: output.content.length,
 		[kStreamingBlockKind]: "cursor-exec",
-		[kCursorExecResolved]: true,
+		[kProviderResolved]: true,
 	};
 	output.content.push(block);
 	const idx = output.content.length - 1;
@@ -3614,7 +3610,7 @@ export function synthesizeCursorExecToolCall(
  * {@link resolveExecHandler} does this for every frame backed by a local tool.
  * Frames answered from a fixed verdict — no handler, no local execution — still
  * need the pair for the same reason: the block was stamped
- * {@link kCursorExecResolved}, so `agent-loop.ts` emits no placeholder for it
+ * {@link kProviderResolved}, so `agent-loop.ts` emits no placeholder for it
  * and `buildSessionContext` strips an unpaired call, taking the whole
  * interaction out of every rebuilt transcript.
  *
@@ -3711,7 +3707,7 @@ export function processInteractionUpdate(
 			[kStreamingBlockIndex]: output.content.length,
 			[kStreamingBlockKind]: "connect-scm",
 			[kStreamingEnvelopeId]: update.message.value.callId || undefined,
-			[kCursorExecResolved]: true,
+			[kProviderResolved]: true,
 		};
 		output.content.push(block);
 		retainStreamedCall(state, block, update.message.value.callId);
@@ -3753,7 +3749,7 @@ export function processInteractionUpdate(
 					[kStreamingEnvelopeId]: update.message.value.callId || undefined,
 				};
 				if (resolvedByExec) {
-					markCursorExecResolved(block);
+					markProviderResolved(block);
 				}
 				output.content.push(block);
 				retainStreamedCall(state, block, update.message.value.callId);
@@ -3780,7 +3776,7 @@ export function processInteractionUpdate(
 					// Only the real envelope id is a correlation key; the minted
 					// fallback below names no frame the server will ever send back.
 					[kStreamingEnvelopeId]: update.message.value.callId || undefined,
-					[kCursorExecResolved]: true,
+					[kProviderResolved]: true,
 				};
 				output.content.push(block);
 				retainStreamedCall(state, block, update.message.value.callId);
@@ -3870,7 +3866,7 @@ export function processInteractionUpdate(
 				//
 				// A completion frame whose optional `toolCall` is absent carries
 				// neither, but must still settle: the block is already marked
-				// `kCursorExecResolved`, so `agent-loop.ts` emits no placeholder for
+				// `kProviderResolved`, so `agent-loop.ts` emits no placeholder for
 				// it and an unpaired call is stripped from every rebuilt transcript.
 				// It reads as "nothing to mirror", the same as a refused snapshot.
 				const snapshot = toolCall ? extractTodoSnapshot(toolCall) : null;

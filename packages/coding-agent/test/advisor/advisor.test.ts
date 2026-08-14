@@ -3,7 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentMessage, AgentTelemetryConfig } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { kProviderResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { TUI } from "@oh-my-pi/pi-tui";
 import {
 	ADVISOR_DEFAULT_TOOL_NAMES,
@@ -525,14 +525,14 @@ describe("advisor", () => {
 						id: "tc-grep",
 						name: "grep",
 						arguments: { pattern: "backoff" },
-						[kCursorExecResolved]: true,
+						[kProviderResolved]: true,
 					},
 					{
 						type: "toolCall",
 						id: "tc-bash",
 						name: "bash",
 						arguments: { command: "ls" },
-						[kCursorExecResolved]: true,
+						[kProviderResolved]: true,
 					},
 					{
 						type: "toolCall",

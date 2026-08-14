@@ -6,7 +6,7 @@ import type { ApiKeyResolveContext, AssistantMessage, ToolCall, ToolResultMessag
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import * as aiStream from "@oh-my-pi/pi-ai/stream";
-import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { kProviderResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -899,7 +899,7 @@ describe("AgentSession retry delay cap", () => {
 			id: "cursor-shell-1",
 			name: "shell",
 			arguments: { command: "pwd" },
-			[kCursorExecResolved]: true as const,
+			[kProviderResolved]: true as const,
 		};
 		const toolResult: ToolResultMessage = {
 			role: "toolResult",
